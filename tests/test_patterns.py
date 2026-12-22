@@ -29,7 +29,12 @@ from omerta.patterns import DEFAULT_PATTERNS, Pattern, is_env_file, is_swap_file
         ("apps/**/.env.*", "apps/.env.local", True),
         ("apps/**/.env.*", "lib/.env.local", False),
         ("secrets/**", "secrets/a/b.txt", True),
-        ("secrets/**", "secrets", True),
+        ("secrets/**", "secrets/a.txt", True),
+        # As in .gitignore: what is under the folder, not a file of its name.
+        ("secrets/**", "secrets", False),
+        ("secrets/**/**", "secrets/a.txt", True),
+        ("secrets/**/**", "secrets", False),
+        ("**", ".env", True),
         ("[.]env", ".env", True),
     ],
 )

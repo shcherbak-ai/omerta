@@ -27,7 +27,8 @@ class Pattern:
 
     Each part between the ``/`` is matched with :func:`fnmatch.fnmatchcase`, so
     ``*`` and ``?`` stay within a part and case counts on every platform; a part
-    that is exactly ``**`` matches any number of folders.
+    that is exactly ``**`` matches any number of folders, none too, and as the
+    last part what is under the folder: one part or more, as in ``.gitignore``.
     """
 
     def __init__(self, text: str) -> None:
@@ -80,5 +81,7 @@ def _match(pattern: tuple[str, ...], path: tuple[str, ...]) -> bool:
         return not path
     head, rest = pattern[0], pattern[1:]
     if head == "**":
+        if not rest:
+            return bool(path)
         return any(_match(rest, path[start:]) for start in range(len(path) + 1))
     return bool(path) and fnmatch.fnmatchcase(path[0], head) and _match(rest, path[1:])

@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from conftest import link_folder
 from omerta import envfiles
@@ -81,6 +83,24 @@ def test_a_double_star_walks_every_folder_but_git_and_nested_repositories(tmp_pa
         "module/.env",
         "vendor/lib/.env",
     ]
+
+
+# Folders and files whose names the parts of a pattern share, so that a pattern
+# matches a file and a folder of one name, at several depths.
+_TREE = ("a", "b/a", "b/b/a", "b/b/b/a", "c/a/a", "c/b", "c/c/b")
+_PARTS = st.sampled_from(["**", "*", "?", "a", "b", "c"])
+
+
+@given(st.lists(_PARTS, min_size=1, max_size=5).map("/".join))
+def test_the_walk_finds_the_files_that_a_pattern_matches(
+    tmp_path_factory: pytest.TempPathFactory, pattern: str
+):
+    top = tmp_path_factory.getbasetemp() / "tree"
+    for name in _TREE:
+        if not (top / name).exists():
+            _write(top / name)
+    matched = [path for path in _TREE if Pattern(pattern).matches(path.split("/"))]
+    assert _found(top, pattern) == sorted(matched, key=lambda path: path.split("/"))
 
 
 def test_a_missing_folder_has_no_sources(tmp_path: Path):
