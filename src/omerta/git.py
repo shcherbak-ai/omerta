@@ -36,6 +36,9 @@ EMPTY_BLOBS = frozenset(
     }
 )
 
+# How much of an object is read at a time, in bytes.
+PIECE = 1 << 20
+
 _VERSION = re.compile(rb"git version (\d+)\.(\d+)(?:\.(\d+))?")
 _NULL = re.compile(r"0+")
 
@@ -325,10 +328,11 @@ class Git:
                         # `<oid> missing`, or nothing from a git that stopped
                         raise _unread(oid, process, errors, stopped=not line)
                     kind, size = header[1].decode("ascii"), int(header[2])
-                    data = b"" if check else stdout.read(size + 1)
-                    if not check and (len(data) != size + 1 or not data.endswith(b"\n")):
-                        raise _unread(oid, process, errors, stopped=len(data) <= size)
-                    yield oid, kind, data[:-1]
+                    data = b"" if check else _read(stdout, size)
+                    # A newline follows the content; after a short one, git's output has ended.
+                    if not check and (end := stdout.read(1)) != b"\n":
+                        raise _unread(oid, process, errors, stopped=not end)
+                    yield oid, kind, data
             finally:
                 # Closed first: the git that a launcher starts (Git for Windows'
                 # cmd\git.exe) outlives the launcher's kill, until it writes to
@@ -336,6 +340,19 @@ class Git:
                 stdout.close()
                 process.kill()
                 process.wait()
+
+
+def _read(stream: IO[bytes], size: int) -> bytes:
+    """``size`` bytes of a stream, or those before its end, read in pieces.
+
+    On Windows, one read of a pipe takes time that grows with the square of
+    the size asked for: 256 MiB took 15 seconds, and 1 in pieces.
+    """
+    pieces = []
+    while size and (piece := stream.read(min(size, PIECE))):
+        pieces.append(piece)
+        size -= len(piece)
+    return b"".join(pieces)
 
 
 def _unread(

@@ -367,6 +367,30 @@ def test_objects_are_read_in_order_with_their_types(repo: Repo):
     assert list(git.objects([blob], check=True)) == [(blob, "blob", b"")]
 
 
+def test_a_large_object_is_read_in_pieces(repo: Repo, monkeypatch: pytest.MonkeyPatch):
+    # On Windows, one read of a pipe takes time that grows with the square of its size.
+    data = bytes(range(256)) * (2 * git_module.PIECE // 256) + b"end"
+    blob = repo.blob(data)
+    git = _git(repo)
+    git.open()
+    sizes: list[int] = []
+
+    class Stream(io.BytesIO):
+        """git's output, which notes how much each read asks for."""
+
+        def read(self, size: int | None = -1, /) -> bytes:
+            sizes.append(size or 0)
+            return super().read(size)
+
+    monkeypatch.setattr(
+        git_module,
+        "_output",
+        lambda process: Stream(process.communicate()[0]),
+    )
+    assert list(git.objects([blob])) == [(blob, "blob", data)]
+    assert sizes == [git_module.PIECE, git_module.PIECE, 3, 1]
+
+
 def test_a_reader_stopped_early_stops_git(repo: Repo):
     # More IDs than the pipes hold, so that git is stopped while they are written.
     blob = repo.blob(b"x" * 4096)
