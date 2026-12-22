@@ -31,10 +31,10 @@ permissions:
   contents: read
 
 env:
-  UV_VERSION: "0.13.8"
+  UV_VERSION: "0.13.15"
   # The SHA-256 of its uv-x86_64-unknown-linux-gnu.tar.gz, which setup-uv
   # checks the download against (see ci.yml): uv is also the build backend.
-  UV_LINUX_X64_SHA256: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
+  UV_LINUX_X64_SHA256: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
 
 jobs:
   publish-gate:
@@ -89,7 +89,7 @@ jobs:
       # setup-uv's cache is off in a workflow_run, and uv build uses uv's own
       # backend: the build downloads nothing but uv and Python.
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_LINUX_X64_SHA256 }}
