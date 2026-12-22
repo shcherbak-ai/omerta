@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import io
+import json
 import os
 import re
 import socket
@@ -42,6 +43,13 @@ def test_version_and_help_exit_with_0(omerta, tmp_path: Path):
         (["check", "-C", "x"], "unrecognized arguments: -C"),
         (["docker", "Dockerfile"], "unrecognized arguments: Dockerfile"),
         (["docker", "--min-chars", "3"], "unrecognized arguments: --min-chars 3"),
+        # A `--` makes PATHs of the arguments after it, which these do not take.
+        (["history", "--", "a.py", "-q"], "unrecognized arguments: a.py -q"),
+        (["docker", "--json", "--", "Dockerfile"], "unrecognized arguments: Dockerfile"),
+        (["check", "--all", "--", "a.py"], "PATH arguments cannot be given with --all"),
+        (["check", "a.py", "--unknown", "b.py"], "unrecognized arguments: --unknown"),
+        (["check", "--env-file", "--", "a.py"], "argument --env-file: expected one argument"),
+        (["--", "check"], "the following arguments are required: COMMAND"),
     ],
 )
 def test_a_usage_error_exits_with_2(omerta, tmp_path: Path, args: list[str], problem: str):
@@ -103,6 +111,43 @@ def test_after_two_dashes_a_file_named_as_an_option_is_a_path(omerta, repo: Repo
     assert omerta("check", "--json", "--", *files, cwd=repo.path).lines == [
         '{"path": "app.py", "line": 1, "variable": "API_KEY", "env_file": ".env", "form": "plain"}'
     ]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--json", "a.py", "b.py", "-q.py"),
+        ("a.py", "--json", "b.py", "-q.py"),
+        ("a.py", "b.py", "-q.py", "--json"),
+        ("--json", "--", "a.py", "b.py", "-q.py"),
+        ("a.py", "--json", "--", "b.py", "-q.py"),
+        ("a.py", "b.py", "--json", "--", "-q.py"),
+        ("a.py", "--env-file", ".env", "b.py", "--json", "--", "-q.py"),
+        # A second `--` is a PATH.
+        ("--json", "a.py", "--", "b.py", "--", "-q.py"),
+    ],
+)
+def test_options_and_paths_are_taken_in_any_order(omerta, repo: Repo, args: tuple[str, ...]):
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    for name in ("a.py", "b.py", "-q.py", "c.py"):
+        repo.write(name, f"{_KEY}\n")
+    repo.add("a.py", "b.py", "-q.py", "c.py")
+    # Without a `--` before it, `-q.py` is `-q` and more.
+    named = "--" in args
+    result = omerta("check", *(arg for arg in args if named or arg != "-q.py"), cwd=repo.path)
+    assert (result.code, result.err) == (1, "")
+    found = [json.loads(line)["path"] for line in result.lines]
+    assert found == (["-q.py", "a.py", "b.py"] if named else ["a.py", "b.py"])
+
+
+def test_two_dashes_with_nothing_after_them_name_no_path(omerta, repo: Repo):
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    repo.write("a.py", f"{_KEY}\n")
+    repo.add("a.py")
+    commit = repo.commit()
+    assert omerta("check", "--", cwd=repo.path).code == 0
+    assert omerta("check", "--all", "--", cwd=repo.path).lines == ["a.py:1: API_KEY (from .env)"]
+    assert omerta("history", "--", cwd=repo.path).lines == [f"{commit} a.py: API_KEY (from .env)"]
 
 
 @pytest.mark.parametrize("name", [".pre-commit-hooks.yaml", ".pre-commit-config.yaml", "README.md"])

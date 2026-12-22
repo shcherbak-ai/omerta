@@ -51,7 +51,7 @@ Hard limits, which keep the tool small and its output exact:
 
 ### Options
 
-`-C PATH`, `--version` and `-h` come before the command, as in git; the others after it, where pre-commit puts its `args`. After a `--`, every argument is a PATH, one with the name of an option too. `omerta docker` searches no value, and takes only `--env-file`, `--json` and `-q`.
+`-C PATH`, `--version` and `-h` come before the command, as in git; the others after it, where pre-commit puts its `args`, before, between or after the PATHs. After the first `--`, wherever it is, every argument is a PATH, one with the name of an option too: for `history` and `docker`, which take none, a usage error. `omerta docker` searches no value, and takes only `--env-file`, `--json` and `-q`.
 
 | Option | Effect |
 | --- | --- |

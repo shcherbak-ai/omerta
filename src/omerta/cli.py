@@ -28,14 +28,11 @@ def main(argv: list[str] | None = None) -> int:
         file or an env file in a build context is found, and 2 on an error,
         which wins over findings.
     """
-    parser, check_parser = _parser()
     # argparse writes each option here as it reads it: after a usage error, the
     # `-C` folders read before it are still known.
     args = argparse.Namespace(folders=[])
     try:
-        parser.parse_args(argv, args)
-        if args.command == "check" and args.all and args.paths:
-            check_parser.error("PATH arguments cannot be given with --all")
+        _parse(sys.argv[1:] if argv is None else argv, args)
     except SystemExit as exit_:  # --help and --version
         return exit_.code if isinstance(exit_.code, int) else 0 if exit_.code is None else 2
     except _UsageError as usage:
@@ -188,6 +185,32 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         """Raise the usage and ``message``, as argparse would print them."""
         raise _UsageError(f"{self.format_usage()}{self.prog}: error: {message}\n")
+
+
+def _parse(given: list[str], args: argparse.Namespace) -> None:
+    """Read the arguments of the command line into ``args``.
+
+    After a ``--``, every argument is a PATH, wherever the options and the
+    PATHs before it are.
+
+    Raises:
+        _UsageError: The command line cannot be read.
+    """
+    parser, check_parser = _parser()
+    end = given.index("--") if "--" in given else len(given)
+    paths = given[end + 1 :]
+    _, left = parser.parse_known_args(given[:end], args)
+    if args.command == "check":
+        # argparse gives a command the PATHs before one of its options only:
+        # those that come after it are left over, with what is no option.
+        more, left = check_parser.parse_known_args(left)
+        args.paths = [*args.paths, *more.paths, *paths]
+    else:
+        left += paths
+    if left:
+        parser.error(f"unrecognized arguments: {' '.join(left)}")
+    if args.command == "check" and args.all and args.paths:
+        check_parser.error("PATH arguments cannot be given with --all")
 
 
 def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
