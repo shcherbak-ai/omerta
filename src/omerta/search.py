@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import hyperscan
@@ -228,10 +229,38 @@ def redact(data: bytes, searched: list[Target], *, escaped: bool = False) -> byt
     """``data`` with each occurrence of a form replaced by its variable's name.
 
     Overlapping occurrences are replaced together, by the names of their
-    variables (``<A|B>``), so that no part of a value is left. With
-    ``escaped``, for the text of an error, a form is found as it is written
-    there too (:func:`_written`).
+    variables (``<A|B>``), so that no part of a value is left. A value that is
+    part of such a name is ``***`` in it. With ``escaped``, for the text of an
+    error, a form is found as it is written there too (:func:`_written`).
     """
+    return _replaced(
+        data,
+        _occupied(data, searched, escaped),
+        lambda names: b"<%s>" % b"|".join(_masked(name.encode(), searched) for name in names),
+    )
+
+
+def _masked(name: bytes, searched: list[Target]) -> bytes:
+    """A variable's name that stands for a value, with no value in it, its own neither."""
+    return _replaced(name, _occupied(name, searched), lambda _: b"***")
+
+
+def _replaced(
+    data: bytes, spans: list[tuple[int, int, list[str]]], shown: Callable[[list[str]], bytes]
+) -> bytes:
+    """``data`` with each span replaced by what its variables are ``shown`` as."""
+    pieces = []
+    done = 0
+    for start, end, names in spans:
+        pieces += [data[done:start], shown(names)]
+        done = end
+    return b"".join(pieces) + data[done:]
+
+
+def _occupied(
+    data: bytes, searched: list[Target], escaped: bool = False
+) -> list[tuple[int, int, list[str]]]:
+    """Each stretch of ``data`` that values occupy, with the variables that they are of."""
     spans = []
     for target in searched:
         for form, _ in target.forms:
@@ -240,8 +269,6 @@ def redact(data: bytes, searched: list[Target], *, escaped: bool = False) -> byt
                 while start >= 0:
                     spans.append((start, start + len(each), target.variable))
                     start = data.find(each, start + 1)
-    pieces = []
-    done = 0
     merged: list[tuple[int, int, list[str]]] = []
     for start, end, variable in sorted(spans):
         if merged and start < merged[-1][1]:
@@ -251,7 +278,4 @@ def redact(data: bytes, searched: list[Target], *, escaped: bool = False) -> byt
                 names.append(variable)
         else:
             merged.append((start, end, [variable]))
-    for start, end, names in merged:
-        pieces += [data[done:start], f"<{'|'.join(names)}>".encode()]
-        done = end
-    return b"".join(pieces) + data[done:]
+    return merged

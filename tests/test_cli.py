@@ -623,6 +623,27 @@ def test_a_value_that_a_version_held_as_another_of_its_key_does_not_enter_again(
     assert (result.code, result.lines) == (1, [f"{commits[0]} a.py: URL (from .env)"])
 
 
+def test_a_variable_whose_name_has_the_value_of_another_is_named_without_it(omerta, repo: Repo):
+    repo.write(
+        ".env", "SERVICE=PAYMENTS_API\nPAYMENTS_API_TOKEN=tok-0123456789\nQ=tok-9876543210\n"
+    )
+    repo.write("c.txt", "tok-9876543210 tok-0123456789\n")
+    repo.write("tok-0123456789.txt", "")
+    repo.add("c.txt", "tok-0123456789.txt")
+    result = omerta("check", cwd=repo.path)
+    # Sorted by the names themselves: P before Q.
+    assert (result.code, result.lines) == (
+        1,
+        [
+            "c.txt:1: <SERVICE>_TOKEN (from .env)",
+            "c.txt:1: Q (from .env)",
+            "<***_TOKEN>.txt (path): <SERVICE>_TOKEN (from .env)",
+        ],
+    )
+    as_json = omerta("check", "--json", "c.txt", cwd=repo.path)
+    assert json.loads(as_json.lines[0])["variable"] == "<SERVICE>_TOKEN"
+
+
 def test_the_entry_point_exits_with_the_code_of_main(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sys, "argv", ["omerta", "--version"])
     assert cli.main() == 0

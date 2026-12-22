@@ -206,6 +206,16 @@ def test_redact_leaves_no_part_of_overlapping_values():
     assert redact(b"abcdefgh12345678 zyxw", [first, third]) == b"<A> <C>"
 
 
+def test_a_name_that_stands_for_a_value_shows_no_value_that_it_has():
+    service = _target((b"PAYMENTS_API", "plain"), variable="SERVICE")
+    token = _target((b"tok-0123456789", "plain"), variable="PAYMENTS_API_TOKEN")
+    itself = _target((b"PLACEHOLDER", "plain"), variable="PLACEHOLDER")
+    searched = [service, token, itself]
+    assert redact(b"PAYMENTS_API_TOKEN", searched) == b"<SERVICE>_TOKEN"
+    assert redact(b"a/tok-0123456789", searched) == b"a/<***_TOKEN>"
+    assert redact(b"a/PLACEHOLDER", searched) == b"a/<***>"
+
+
 def test_a_target_never_shows_its_forms():
     assert _KEY not in repr(_target((_KEY.encode(), "plain")))
 
@@ -213,8 +223,8 @@ def test_a_target_never_shows_its_forms():
 # The forms of an example are cut from one short text of two letters, and of
 # NULs too in half of them, often the whole of it, so that they overlap each
 # other and themselves (`aba` in `ababa`), share prefixes, lie inside each
-# other, start at one position and repeat. No `<`, `|`, `>` or capital letter:
-# those are the redaction's own, and variables are named in capitals.
+# other, start at one position and repeat. The names of variables can have them
+# too. No `<`, `|`, `>` or `*`: those are the redaction's own.
 _KINDS = st.sampled_from(["plain", "url", "json", "base64"])
 _NOISE = st.text("ab%\0", min_size=1, max_size=3).map(str.encode)
 
@@ -229,7 +239,8 @@ def _example(draw: st.DrawFn) -> tuple[list[Target], bytes]:
     }
     cuts = st.one_of(st.just(text), st.sampled_from(sorted(parts)))
     searched = []
-    for variable in draw(st.lists(st.sampled_from(["A", "B", "AB"]), min_size=1, max_size=3)):
+    names = st.sampled_from(["A", "B", "AB", "a", "aBa", "ab"])
+    for variable in draw(st.lists(names, min_size=1, max_size=3)):
         members: list[tuple[int, int, bytes, str]] = []
         for value in range(draw(st.integers(1, 2))):
             for form in draw(st.lists(cuts, min_size=1, max_size=3, unique=True)):
@@ -331,7 +342,7 @@ def test_redact_replaces_every_byte_of_every_occurrence_and_keeps_the_rest(
     shown = redact(content, searched)
     covered = _covered(content, searched)
     kept = bytes(byte for byte, hidden in zip(content, covered, strict=True) if not hidden)
-    assert re.sub(rb"<[A-Z|]+>", b"", shown) == kept
+    assert re.sub(rb"<[ABab*|]+>", b"", shown) == kept
     for target in searched:
         for form, _ in target.forms:
             assert form not in shown

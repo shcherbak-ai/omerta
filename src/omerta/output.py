@@ -88,11 +88,11 @@ def _same(raw: bytes) -> bytes:
 
 
 Hide = Callable[[bytes], bytes]
-"""What a path or an env file's name is shown as: with each value replaced by its variable."""
+"""What a path or a name is shown as: with each value replaced by its variable."""
 
 
 def text_line(finding: Finding, hide: Hide = _same) -> str:
-    """A finding as a line of text, with ``hide`` applied to its path and env file."""
+    """A finding as a line of text, with ``hide`` applied to its path and names."""
     where = finding.commit or finding.blob or finding.tag
     if finding.message:
         place = f"{where} (message)"
@@ -109,13 +109,13 @@ def text_line(finding: Finding, hide: Hide = _same) -> str:
         return f"{place}: in the build context of {quote(hide(finding.dockerfile))}"
     if finding.variable is None:
         return f"{place}: tracked env file"
-    variable = quote(finding.variable.encode("utf-8"))
+    variable = quote(hide(finding.variable.encode("utf-8")))
     env_file = quote(hide(os.fsencode(finding.env_file or "")))
     return f"{place}: {variable} (from {env_file})"
 
 
 def json_line(finding: Finding, hide: Hide = _same) -> str:
-    """A finding as a JSON object on one line, with ``hide`` applied to its path and env file."""
+    """A finding as a JSON object on one line, with ``hide`` applied to its path and names."""
     record: dict[str, Any] = {}
     if not finding.message:
         record["path"] = None if finding.path is None else quote(hide(finding.path))
@@ -134,7 +134,7 @@ def json_line(finding: Finding, hide: Hide = _same) -> str:
     elif finding.variable is None:
         record["tracked_env_file"] = True
     else:
-        record["variable"] = quote(finding.variable.encode("utf-8"))
+        record["variable"] = quote(hide(finding.variable.encode("utf-8")))
         record["env_file"] = quote(hide(os.fsencode(finding.env_file or "")))
         record["form"] = finding.form
     return json.dumps(record, ensure_ascii=False)
