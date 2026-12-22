@@ -138,6 +138,13 @@ $ omerta docker
 .env: in the build context of Dockerfile
 ```
 
+Like the other commands, it looks at the env files that `env-files` names, by default those at the root. For a `.env` beside each service's Dockerfile, such as `api/.env`, name them:
+
+```toml
+# .omerta.toml
+env-files = ["**/.env", "**/.env.*"]
+```
+
 A Dockerfile (`Dockerfile`, `Dockerfile.*` or `*.Dockerfile`) is taken to be built from its own folder, as `docker build .` beside it builds it, and its own `<name>.dockerignore` comes before the folder's `.dockerignore`, as in Docker. For one built from another folder, name it:
 
 ```toml
@@ -165,7 +172,7 @@ omerta history         # every file version and message reachable from a branch,
 omerta docker          # the env files in the build context of each Dockerfile
 ```
 
-- **Values** come from `.env` and `.env.*` at the root that git does not track. Templates (`*.example`, `*.sample`, `*.template`) are skipped.
+- **Values** come from `.env` and `.env.*` at the root that git does not track; `env-files` names others. Templates (`*.example`, `*.sample`, `*.template`) are skipped.
 - **A tracked env file** is a leak in itself.
 - **Each value** is searched as written, percent-encoded, JSON-escaped and base64-encoded, in text, binary files and file names.
 - **`history`** reports a value at the commit where it enters a file.
@@ -195,7 +202,7 @@ env-files = [".env.local", ".env.*.local"]
 ignore = ["DB_HOST", "DB_USER"]
 ```
 
-Each setting has an option, which overrides it for one run, except `--ignore`, which adds to it. `-C PATH` goes before the command, as in git:
+Each setting but `docker-contexts` has an option, which overrides it for one run, except `--ignore`, which adds to it. `-C PATH` goes before the command, as in git:
 
 ```bash
 omerta check --all --ignore DB_HOST --ignore DB_USER
