@@ -11,6 +11,7 @@ import codecs
 import os
 import posixpath
 import re
+import unicodedata
 from pathlib import Path
 from typing import BinaryIO
 
@@ -256,24 +257,55 @@ def _texts(top: Path, env_files: list[str]) -> list[str]:
 
     Docker sends a symbolic link as a link, which an image then holds leading
     nowhere, and the file it leads to in its own right, under that file's path,
-    where that is in the build context. So a linked env file is judged by that
-    file, and reported at its path; one that leads out of the working tree, or
-    to a template, holds nothing a build could take.
+    where that is in the build context, spelled as its folder lists it
+    (:func:`_real`). So a linked env file is judged by that file, and reported
+    at its path; one that leads out of the working tree, or to a template,
+    holds nothing a build could take.
 
     Returns:
         The paths from the root with ``/``, each once, in the order of the env files.
     """
-    real = Path(os.path.realpath(top))
+    real = _real(top)
     texts: dict[str, None] = {}
     for path in env_files:
         file = top.joinpath(*path.split("/"))
         if not file.is_symlink():
             texts[path] = None
             continue
-        target = Path(os.path.realpath(file))
+        target = _real(file)
         if target.is_relative_to(real) and not is_template(target.name):
             texts[target.relative_to(real).as_posix()] = None
     return list(texts)
+
+
+def _real(path: Path) -> Path:
+    """Where the links of a path lead, each name spelled as its folder lists it.
+
+    A disk that opens a name in another case, or in another Unicode form (on
+    macOS, or a Windows drive in WSL), follows a link to ``Secrets.txt`` to
+    ``secrets.txt``, while ``os.path.realpath`` keeps the link's spelling there.
+    """
+    real = Path(os.path.realpath(path))
+    found = Path(real.anchor)
+    for part in real.parts[1:]:
+        found /= _as_listed(found, part)
+    return found
+
+
+def _as_listed(folder: Path, name: str) -> str:
+    """A name as its folder lists it, or as it is where the folder does not list it."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return name
+    if name in names:
+        return name
+    return next((listed for listed in names if _folded(listed) == _folded(name)), name)
+
+
+def _folded(name: str) -> str:
+    """A name in the one form that its spellings in any case and any Unicode form have."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
 
 
 def _opened(top: Path, folder: str) -> str | None:
@@ -288,8 +320,8 @@ def _opened(top: Path, folder: str) -> str | None:
         where the folder leads out of the working tree, where no env file of
         it is.
     """
-    real = Path(os.path.realpath(top))
-    opened = Path(os.path.realpath(top.joinpath(*folder.split("/")) if folder else top))
+    real = _real(top)
+    opened = _real(top.joinpath(*folder.split("/")) if folder else top)
     if not opened.is_relative_to(real):
         return None
     relative = opened.relative_to(real).as_posix()

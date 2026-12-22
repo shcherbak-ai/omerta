@@ -254,6 +254,54 @@ def test_a_linked_env_file_is_judged_by_the_file_it_leads_to(
     assert docker._texts(top, env_files) == ["config/app.secrets", ".env.local"]
 
 
+def test_where_a_link_leads_is_spelled_as_its_folder_lists_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # As macOS follows a link to `Conf/Secre\u0301ts.txt` to `conf/secréts.txt`,
+    # keeping the link's spelling in realpath.
+    (tmp_path / "conf").mkdir()
+    (tmp_path / "conf" / "secréts.txt").touch()
+    (tmp_path / "conf" / "other.txt").touch()
+    link = tmp_path / ".env"
+    realpath = os.path.realpath
+
+    def spelled(path: Path, **options: object) -> str:
+        if Path(path) == link:
+            return os.path.join(realpath(tmp_path), "Conf", "Secre\u0301ts.txt")
+        return realpath(path)
+
+    monkeypatch.setattr(os.path, "realpath", spelled)
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == link)
+    assert docker._texts(tmp_path, [".env"]) == ["conf/secréts.txt"]
+    # A configured folder that is a link is opened where it leads, as listed.
+    link = tmp_path / "alias"
+    monkeypatch.setattr(
+        os.path,
+        "realpath",
+        lambda path, **options: (
+            os.path.join(realpath(tmp_path), "Conf") if Path(path) == link else realpath(path)
+        ),
+    )
+    assert docker._opened(tmp_path, "alias") == "conf"
+
+
+@pytest.mark.usefixtures("symlinks")
+def test_a_linked_env_file_is_the_name_its_folder_lists(repo: Repo, omerta, tmp_path: Path):
+    # As Docker 29.9 builds it on a disk that opens a name in any case: it sends
+    # `secrets.txt`, under that name, and matches the ignore file with it.
+    (tmp_path / "probe").mkdir()
+    if not (tmp_path / "PROBE").exists():
+        pytest.skip("this file system tells names apart by case")
+    repo.write("Dockerfile", "FROM scratch\n")
+    repo.write("secrets.txt", f"API_KEY={_KEY}\n")
+    (repo.path / ".env").symlink_to("Secrets.txt")
+    repo.write(".dockerignore", "Secrets.txt\n")
+    result = omerta("docker", cwd=repo.path)
+    assert result.lines == ["secrets.txt: in the build context of Dockerfile"]
+    repo.write(".dockerignore", "secrets.txt\n")
+    assert omerta("docker", cwd=repo.path).code == 0
+
+
 @pytest.mark.usefixtures("symlinks")
 def test_a_build_takes_the_file_a_linked_env_file_leads_to(repo: Repo, omerta):
     # Docker sends the link as a link, and the file it leads to in its own right.
