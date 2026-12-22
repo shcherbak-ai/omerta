@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import zlib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -13,7 +15,7 @@ from hypothesis import strategies as st
 from conftest import GIT_VERSION, Repo
 from omerta import history
 from omerta.errors import OmertaError
-from omerta.git import GITLINK
+from omerta.git import GITLINK, Git
 from omerta.history import Change, parse_log, parse_objects
 
 _KEY = "sk-test-0123456789abcdef"
@@ -165,6 +167,61 @@ def test_a_file_that_replaces_a_submodule_is_a_file_added(project: Repo, omerta)
     assert omerta("history", cwd=project.path).lines == found
 
 
+def _spoil(repo: Repo, oid: str, content: bytes) -> None:
+    """Overwrite the file of an object that git keeps in a file of its own."""
+    loose = repo.path / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.chmod(0o644)
+    loose.write_bytes(content)
+
+
+def test_an_error_comes_after_what_was_found_before_it(project: Repo, omerta):
+    project.write(".env.prod", "X=1\n")
+    project.write("a.py", f"{_KEY}\n")
+    project.write("z.py", "x = 1\n")
+    project.add(".env.prod", "a.py", "z.py")
+    commit = project.commit(f"use {_KEY}")
+    found = [
+        f"{commit} .env.prod: tracked env file",
+        f"{commit} a.py: API_KEY (from .env)",
+        f"{commit} (message): API_KEY (from .env)",
+    ]
+    oid = project.oid("HEAD:z.py")
+    # The object cannot be read at all: its type is not known.
+    _spoil(project, oid, b"garbage")
+    result = omerta("history", cwd=project.path)
+    assert (result.code, result.lines) == (2, found)
+    assert result.err == f"omerta: git object {oid} cannot be read\n"
+    # It breaks off: its type is known, and git fails where its content is read.
+    _spoil(project, oid, zlib.compress(b"blob 9999\0" + bytes(range(256)) * 40)[:60])
+    result = omerta("history", cwd=project.path)
+    assert (result.code, result.lines) == (2, found)
+    assert "git cat-file failed with exit status 128" in result.err
+
+
+def test_without_sources_an_object_that_cannot_be_read_is_still_an_error(repo: Repo, omerta):
+    commit = _commit_file(repo, ".env.prod", "X=1\n")
+    oid = repo.oid("HEAD:.env.prod")
+    _spoil(repo, oid, b"garbage")
+    result = omerta("history", cwd=repo.path)
+    assert (result.code, result.lines) == (2, [f"{commit} .env.prod: tracked env file"])
+    assert result.err == f"omerta: git object {oid} cannot be read\n"
+
+
+def test_a_value_is_not_said_to_enter_where_the_replaced_version_cannot_be_read(
+    project: Repo, omerta
+):
+    # The older version of a.py holds the value too, so that none enters at the newer one.
+    _commit_file(project, "a.py", f"old = '{_KEY}'\n")
+    oid = project.oid("HEAD:a.py")
+    project.write("a.py", f"new = '{_KEY}'\n")
+    project.write("b.py", f"new = '{_KEY}'\n")
+    project.add("a.py", "b.py")
+    commit = project.commit("new")
+    _spoil(project, oid, b"garbage")
+    result = omerta("history", cwd=project.path)
+    assert (result.code, result.lines) == (2, [f"{commit} b.py: API_KEY (from .env)"])
+
+
 def test_each_value_of_a_key_given_twice_is_reported_where_it_enters(project: Repo, omerta):
     (project.path / ".env").write_text(f"API_KEY={_KEY}\nAPI_KEY=sk-second-9876543210\n")
     first = _commit_file(project, "app.py", f"a = '{_KEY}'\n")
@@ -216,6 +273,7 @@ def test_a_partial_clone_fails_at_the_first_blob_never_fetched(
 ):
     project.git("config", "uploadpack.allowFilter", "true")
     _commit_file(project, "a.py", f"{_KEY}\n")
+    env = _commit_file(project, ".env.prod", "X=1\n")
     project.git("rm", "-q", "a.py")
     project.commit("remove")
     clone = tmp_path / "partial"
@@ -225,6 +283,8 @@ def test_a_partial_clone_fails_at_the_first_blob_never_fetched(
     assert result.code == 2
     # Before 2.45, git would fetch what it reads: omerta does not run it here.
     assert ("partial clone" if GIT_VERSION < (2, 45) else "missing blob object") in result.err
+    # The paths of the history are known all the same.
+    assert result.lines == ([] if GIT_VERSION < (2, 45) else [f"{env} .env.prod: tracked env file"])
     result.assert_silent_about(_KEY)
 
 
@@ -381,8 +441,12 @@ def _held(version: Version) -> set[tuple[str, str]]:
     }
 
 
-def _model(commits: list[Commit], ids: list[str]) -> list[dict]:
-    """The findings of ``history --json``, by its rules, in their order."""
+def _model(commits: list[Commit], ids: list[str], read: set[bytes] | None = None) -> list[dict]:
+    """The findings of ``history --json``, by its rules, in their order.
+
+    With the contents that were ``read`` before an error, a value is known to
+    enter where the content of every file that decides it is among them.
+    """
     found = []
     for number, (parents, tree) in enumerate(commits):
         for path, version in tree.items():
@@ -398,6 +462,9 @@ def _model(commits: list[Commit], ids: list[str]) -> list[dict]:
             if _ALPHA in path and all(other is None for other in replaced):
                 record = {**place, "in_path": True, "variable": "KEY", **source}
                 found.append(((path, 1, "KEY", -number), record))
+            deciding = {each[1] for each in (version, *replaced) if each and each[0] != GITLINK}
+            if read is not None and not deciding <= read:
+                continue
             before = set().union(*map(_held, replaced))
             for variable in sorted({variable for variable, _ in _held(version) - before}):
                 record = {**place, "variable": variable, **source}
@@ -435,6 +502,52 @@ def test_history_reports_what_a_model_of_its_rules_reports(
     tmp_path_factory: pytest.TempPathFactory, omerta, commits: list[Commit]
 ):
     folder = tmp_path_factory.mktemp("history")
+    expected = _model(commits, _build(folder, commits))
+    _note_cases(commits)
+    result = omerta("history", "--json", cwd=folder)
+    assert [json.loads(line) for line in result.lines] == expected
+    assert result.code == (1 if expected else 0)
+
+
+@settings(max_examples=30, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(commits=_histories(), last=st.integers(0, 12), types=st.booleans())
+def test_history_cut_short_by_an_error_reports_what_the_objects_before_it_decide(
+    tmp_path_factory: pytest.TempPathFactory,
+    omerta,
+    commits: list[Commit],
+    last: int,
+    types: bool,
+):
+    folder = tmp_path_factory.mktemp("history")
+    ids = _build(folder, commits)
+    objects = Git.objects
+    read: set[bytes] = set()
+    failed = []
+
+    def cut(self: Git, oids: list[str], check: bool = False) -> Iterator[tuple[str, str, bytes]]:
+        """The objects before the one ``last`` places from the end, which cannot be read.
+
+        That is where the blobs are. It fails as the types are read, or the contents.
+        """
+        if check != types or last >= len(oids):
+            yield from objects(self, oids, check)
+            return
+        failed.append(True)
+        before = oids[: len(oids) - 1 - last]
+        read.update(data for _, kind, data in objects(self, before) if kind == "blob")
+        yield from objects(self, before, check)
+        raise OmertaError("git object cannot be read")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Git, "objects", cut)
+        result = omerta("history", "--json", cwd=folder)
+    expected = _model(commits, ids, read if failed else None)
+    assert [json.loads(line) for line in result.lines] == expected
+    assert result.code == (2 if failed else 1 if expected else 0)
+
+
+def _build(folder: Path, commits: list[Commit]) -> list[str]:
+    """Make a repository with the history and an ``.env``; the commits' IDs."""
     subprocess.run(["git", "init", "-q", str(folder)], check=True, capture_output=True)
     (folder / ".env").write_text(
         "".join(
@@ -453,8 +566,4 @@ def test_history_reports_what_a_model_of_its_rules_reports(
         capture_output=True,
     )
     oids = dict(line.split() for line in marks.read_text().splitlines())
-    expected = _model(commits, [oids[f":{number + 1}"] for number in range(len(commits))])
-    _note_cases(commits)
-    result = omerta("history", "--json", cwd=folder)
-    assert [json.loads(line) for line in result.lines] == expected
-    assert result.code == (1 if expected else 0)
+    return [oids[f":{number + 1}"] for number in range(len(commits))]
