@@ -8,6 +8,7 @@ that Docker refuses or that omerta does not match.
 from __future__ import annotations
 
 import posixpath
+import re
 
 import pytest
 from hypothesis import given
@@ -528,6 +529,17 @@ def test_an_escape_or_class_go_refuses_is_an_error_once_tried(pattern: str):
         ("\\x{0041}", "A", True),
         # `\Q\E` ends no repetition, so the next repeats the one before.
         ("x*a{2}\\Q\\E{2}", "xaaaa", True),
+        ("[x]a{2,3}\\Q\\E{2}", "xaaaaa", True),
+        ("[x]a{2,3}\\Q\\E{2}", "xaaa", False),
+        ("[x]a{2}\\Q\\E{1,2}", "xaaaa", True),
+        ("[x]a{2}\\Q\\E{1,2}", "xaaa", False),
+        ("[x]a{2}\\Q\\E{2,}", "xaaaaaa", True),
+        ("[x]a{2}\\Q\\E{2,}", "xaaaaa", False),
+        ("[x]a{2}\\Q\\E{0}\\Q\\E{1000}", "x", True),
+        ("[x]a{40}\\Q\\E{25}", "x" + "a" * 1000, True),
+        # An assertion that need not hold, and one asked for twice.
+        ("[x]\\b{0}a", "xa", True),
+        ("[x]\\b{2}a", "xa", False),
     ],
 )
 def test_bars_and_braces_reach_go_as_they_are(pattern: str, path: str, left_out: bool):
@@ -535,7 +547,8 @@ def test_bars_and_braces_reach_go_as_they_are(pattern: str, path: str, left_out:
 
 
 @pytest.mark.parametrize(
-    "pattern", ["x*a{2}{3}", "*{2}", "x*|{2}", "x*a{1001}", "x*a{3,2}", "x*a{100000000}"]
+    "pattern",
+    ["x*a{2}{3}", "*{2}", "x*|{2}", "x*a{1001}", "x*a{3,2}", "x*a{100000000}", "x*a{40}\\Q\\E{26}"],
 )
 def test_a_repetition_go_refuses_is_an_error_once_tried(pattern: str):
     assert _error_on_match([pattern], "x") == ".dockerignore, line 1: Docker refuses this pattern"
@@ -690,6 +703,69 @@ def test_a_class_that_matches_a_slash_is_tried_there_too():
     # class and fail on the `/` left; the regular expression tries `/`.
     assert _compile("aa*[^a]*", "/")("aa?/")
     assert _glob_match("aa*[^a]*", "aa?/")
+
+
+def test_a_pattern_of_many_stars_takes_no_longer_than_any_other():
+    # Python's `re` tries the ways to match one after another, and would not
+    # come to an end on the first name; Docker answers at once.
+    pattern = "*a*a*a*a*a*a*a*a*b"
+    assert not _left_out([pattern], ".env." + "a" * 60)
+    assert _left_out([pattern], ".env." + "a" * 60 + "b")
+    assert not _left_out(["*a" * 100 + "*b"], "a" * 250)
+    assert not _left_out(["?{0,1000}" * 20 + "b"], "a" * 250)
+
+
+# The pieces of a pattern, each as patternmatcher and Go read it, written for
+# Python's `re`, with a text that it can match; the first ones can be repeated.
+_REPEATABLE = [
+    ("a", "a", "a"),
+    ("b", "b", "b"),
+    (".", r"\.", "."),
+    ("/", "/", "/"),
+    ("?", "[^/]", "a"),
+    ("[a-c]", "[a-c]", "b"),
+    ("[^a]", "[^a]", "/"),
+    ("[[:digit:]_]", "[0-9_]", "1"),
+    ("\\d", "[0-9]", "1"),
+    ("\\W", "[^0-9A-Za-z_]", "/"),
+    ("\\x61", "a", "a"),
+    ("\\b", r"\b", ""),
+    ("\\B", r"\B", ""),
+]
+_PIECES = [*_REPEATABLE, ("*", "[^/]*", "ab"), ("**/", "(?:.*/)?", "b/a/"), ("|", "|", "")]
+_REPEATS = [
+    ("{2}", "(?:%s){2}"),
+    ("{0,2}", "(?:%s){0,2}"),
+    ("{1,}", "(?:%s)+"),
+    ("{2}\\Q\\E{1,2}", "(?:(?:%s){2}){1,2}"),
+    ("{1,2}\\Q\\E{2,}", "(?:(?:%s){1,2}){2,}"),
+]
+
+
+@st.composite
+def _expression_and_path(draw: st.DrawFn) -> tuple[str, str, str]:
+    """A pattern, the same for Python's ``re``, and a path that it often matches."""
+    # A `?` first makes every pattern a regular expression.
+    pattern, expected, path = "?", "^[^/]", "a"
+    for _ in range(draw(st.integers(1, 6))):
+        # A `*` right after a `*` would make a `**` of the two.
+        pieces = [piece for piece in _PIECES if not (pattern[-1] == "*" and piece[0][0] == "*")]
+        written, meant, text = draw(st.sampled_from(pieces))
+        if (written, meant, text) in _REPEATABLE and draw(st.integers(0, 2)) == 0:
+            repeat, around = draw(st.sampled_from(_REPEATS))
+            written, meant = written + repeat, around % meant
+            text *= draw(st.integers(0, 4))
+        pattern, expected, path = pattern + written, expected + meant, path + text
+    if draw(st.integers(0, 3)) == 0:
+        at = draw(st.integers(0, len(path) - 1))
+        path = path[:at] + draw(st.sampled_from("ab/1._")) + path[at + 1 :]
+    return pattern, rf"{expected}\Z", path
+
+
+@given(_expression_and_path())
+def test_a_regular_expression_matches_what_python_s_matches(case: tuple[str, str, str]):
+    pattern, expected, path = case
+    assert _compile(pattern, "/")(path) == (re.search(expected, path, re.ASCII) is not None)
 
 
 @given(st.text(st.sampled_from("ab./"), max_size=12))

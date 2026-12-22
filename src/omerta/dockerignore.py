@@ -15,10 +15,11 @@ the pattern the first time it matches a path with it. That expression is read
 here as Go reads it, Go's escapes and classes too (``\\d``, ``\\b``, ``\\x41``,
 ``[[:alpha:]]``), which a backslash makes of a letter on Linux and macOS, and
 the alternations and repetitions that ``|``, ``{`` and ``}`` make, which
-patternmatcher leaves unescaped, and written for Python's ``re``. A pattern
-that Docker refuses is an error, and so is one with a Unicode class (``\\pL``),
-which Python's ``re`` cannot write, once it is matched: omerta never guesses
-what a pattern leaves out.
+patternmatcher leaves unescaped, and matched as Go matches it, every way to
+match at once: Python's ``re``, which tries one way after another, would not
+come to an end on some patterns. A pattern that Docker refuses is an error, and
+so is one with a Unicode class (``\\pL``), whose characters are not known here,
+once it is matched: omerta never guesses what a pattern leaves out.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from __future__ import annotations
 import codecs
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from omerta.errors import OmertaError
 from omerta.git import WINDOWS
@@ -66,6 +67,9 @@ Ranges = tuple[tuple[int, int], ...]
 
 _LAST = 0x10FFFF
 
+# What `.` takes: any character but a line feed.
+_ANY: Ranges = ((0, 0x09), (0x0B, _LAST))
+
 # The classes of Go's regular expressions, ASCII only: Perl's (`\d`, `\s`, `\w`,
 # and their capitals for the rest), where `\s` leaves out `\v`, unlike Python's,
 # and POSIX's (`[[:alpha:]]`, `[[:^alpha:]]` for the rest).
@@ -91,15 +95,16 @@ _POSIX: dict[str, Ranges] = {
     "xdigit": ((0x30, 0x39), (0x41, 0x46), (0x61, 0x66)),
 }
 
-# The one-letter Unicode classes (`\pL`), which Python's `re` has no way to write.
+# The one-letter Unicode classes (`\pL`), whose characters omerta does not know.
 _UNICODE_LETTERS = "CLMNPSZ"
 
 # The characters of Go's C escapes (`\t`); there is no `\b`, a word boundary.
 _C_ESCAPES = {"a": 0x07, "f": 0x0C, "n": 0x0A, "r": 0x0D, "t": 0x09, "v": 0x0B}
 
-# The assertions of Go's regular expressions, outside a class, for Python's `re`
-# with its ASCII flag, under which `\b` is a boundary of `[0-9A-Za-z_]`, as in Go.
-_ASSERTIONS = {"A": r"\A", "b": r"\b", "B": r"\B", "z": r"\Z"}
+# The assertions of Go's regular expressions, outside a class: `^` and `\A` at the
+# start, `$` and `\z` at the end, and `\b` and `\B` where a word (`\w`) starts or
+# ends, and where none does.
+_ASSERTIONS = {"A": "^", "b": "b", "B": "B", "z": "$"}
 
 # What a path has where its name is not Unicode: os.scandir gives a byte that is
 # not UTF-8 as a surrogate on Linux and macOS, and an unpaired UTF-16 surrogate
@@ -545,101 +550,224 @@ def _compile(text: str, separator: str) -> Callable[[str], bool]:
     if kind == "suffix":
         end = text[2:]
         return lambda path: path.endswith(end) or (end.startswith(separator) and path == end[1:])
-    built: list[re.Pattern[str]] = []
+    built: list[list[_Step]] = []
 
     def matches(path: str) -> bool:
         """Whether the regular expression, built at the first call, matches a path."""
         if not built:
-            built.append(re.compile(_python(f"{regex}$"), re.ASCII))
-        return built[0].search(_UNDECODED.sub("\ufffd", path)) is not None
+            built.extend(_alternatives(f"{regex}$"))
+        path = _UNDECODED.sub("\ufffd", path)
+        return any(_found(steps, path) for steps in built)
 
     return matches
 
 
-def _python(source: str) -> str:
-    """A regular expression of patternmatcher's, written for Python's ``re`` to read as Go does.
+@dataclass(frozen=True)
+class _Step:
+    """A step of a regular expression: some characters, an assertion or a fork."""
 
-    Outside a class, it has anchors (``^``, and ``$`` at its end), ``.``,
-    groups, alternations and repetitions, classes, and escapes, which are
-    written out as Go reads them; any other character stands for itself. It is
-    compiled with ``re.ASCII``.
+    ranges: Ranges = ()
+    """The characters it takes, one after another; none for an assertion or a fork."""
+
+    least: int = 1
+    last: int = 1
+    endless: bool = False
+    """How many of them it takes: from ``least`` to ``last``, or, where it is
+    endless, any number from ``least`` on, of which ``last`` is one."""
+
+    assertion: str = ""
+    """What holds where it is, ``^``, ``$``, ``b`` or ``B``, for an assertion."""
+
+    forks: tuple[int, ...] = ()
+    """The steps that a fork goes on to, counted from its own."""
+
+
+def _found(steps: list[_Step], path: str) -> bool:
+    """Whether a regular expression, or one of its alternatives, matches somewhere in a path.
+
+    As Go's own matcher does, it follows every way to match at once, a
+    character at a time, so that the time it takes is bounded by the length of
+    the steps times that of the path, whatever the pattern: Python's ``re``
+    tries one way after another, which ``*a*a*a*a*b`` and a name of sixty
+    ``a`` have no end of. A step that takes several characters is held once,
+    with the numbers of them that it can have taken so far.
+    """
+    anchored = bool(steps) and steps[0].assertion == "^"
+    held: dict[int, int] = {}
+    for position in range(len(path) + 1):
+        # The steps reached here, each with the numbers of characters that it
+        # has taken on the ways to here, as the bits of an integer.
+        reached: dict[int, int] = {}
+        pending = [] if anchored and position else [0]
+        if held:
+            code = ord(path[position - 1])
+            for index, taken in held.items():
+                step = steps[index]
+                for low, high in step.ranges:
+                    if low <= code <= high:
+                        break
+                else:
+                    continue
+                taken <<= 1
+                if taken >> (step.last + 1):
+                    # Past the most that it takes, or as good as the last.
+                    taken &= (2 << step.last) - 1
+                    if step.endless:
+                        taken |= 1 << step.last
+                if taken:
+                    reached[index] = taken
+                if taken >> step.least:
+                    pending.append(index + 1)
+        while pending:
+            index = pending.pop()
+            if index == len(steps):
+                return True
+            taken = reached.get(index, 0)
+            if taken & 1:
+                continue
+            reached[index] = taken | 1
+            step = steps[index]
+            if step.forks:
+                pending.extend(index + fork for fork in step.forks)
+            elif not step.least or (step.assertion and _holds(step.assertion, path, position)):
+                pending.append(index + 1)
+        if not reached:
+            return False
+        held = reached
+    return False
+
+
+def _holds(assertion: str, path: str, position: int) -> bool:
+    """Whether an assertion holds between two characters of a path, or at an end."""
+    if assertion == "^":
+        return position == 0
+    if assertion == "$":
+        return position == len(path)
+    words = [
+        0 <= at < len(path) and any(low <= ord(path[at]) <= high for low, high in _PERL["w"])
+        for at in (position - 1, position)
+    ]
+    return (words[0] != words[1]) == (assertion == "b")
+
+
+def _alternatives(source: str) -> list[list[_Step]]:
+    """A regular expression of patternmatcher's, read as Go reads it: its alternatives, as steps.
+
+    Outside a class, it has anchors (``^``, and ``$`` at its end), ``.``, the
+    group ``(.*/)?``, the only one, alternations and repetitions, classes, and
+    escapes; any other character stands for itself. A repetition (``*``, or
+    ``{2}``, ``{2,}``, ``{2,5}``) applies to the item before it. As in Go, one
+    with no item before it, or right after another, is an error, while an
+    empty ``\\Q\\E`` between two lets the second repeat the first.
 
     Raises:
         _RefusedError: Go refuses it.
         _UnsupportedError: It has a Unicode class (``\\pL``).
     """
-    return _sequence(source, 0)[0]
-
-
-def _sequence(source: str, position: int) -> tuple[str, int]:
-    """The items of a regular expression, from a position to the end or to a ``)``.
-
-    A repetition (``*``, ``?``, or ``{2}``, ``{2,}``, ``{2,5}``) applies to the
-    item before it, which Python is given in a group of its own: Python refuses
-    to repeat an assertion such as ``^``, which Go repeats. As in Go, one with
-    no item before it, or right after another, is an error.
-
-    Returns:
-        The expression for Python, and the position after its ``)``.
-
-    Raises:
-        _RefusedError: Go refuses it.
-        _UnsupportedError: It has a Unicode class (``\\pL``).
-    """
-    items: list[str] = []
+    steps: list[_Step] = []
+    alternatives = [steps]
+    # Where the last item starts, and how often its repetitions repeat it.
+    item, copies = -1, 1
     after_repeat = False
+    position = 0
     while position < len(source):
         char = source[position]
-        if char == ")":
-            return "".join(items), position + 1
         repeat = _repeat(source, position)
         if repeat is not None:
-            if after_repeat or not items or items[-1] == "|":
+            least, most, position = repeat
+            if after_repeat or item < 0:
                 raise _RefusedError
-            quantifier, position = repeat
-            items[-1] = f"(?:{items[-1]}){quantifier}"
+            if char == "{":
+                copies = _copies(copies, least, most)
+            steps[item:] = _repeated(steps[item:], least, most)
             after_repeat = True
             continue
         after_repeat = False
-        if char == "\\":
-            pieces, position = _python_escape(source, position)
-            items.extend(pieces)
+        if char == "|":
+            steps = []
+            alternatives.append(steps)
+            item, position = -1, position + 1
+            continue
+        if char == "(":
+            # patternmatcher's `(.*/)?`: any folders, or none.
+            end = source.index(")?", position)
+            separator = ord(source[end - 1])
+            items = [
+                [_Step(forks=(1, 3)), _Step(_ANY, 0, 1, True), _Step(((separator, separator),))]
+            ]
+            position, after_repeat = end + 2, True
+        elif char == "\\":
+            items, position = _escape(source, position)
         elif char == "[":
-            text, position = _python_class(source, position + 1)
-            items.append(text)
-        elif char == "(":
-            text, position = _sequence(source, position + 1)
-            items.append(f"(?:{text})")
+            ranges, position = _class(source, position + 1)
+            items = [[_Step(ranges)]]
         else:
-            items.append(r"\Z" if char == "$" else char if char in "^.|" else _literal(ord(char)))
-            position += 1
-    return "".join(items), position
+            if char in "^$":
+                step = _Step(assertion=char)
+            else:
+                step = _Step(_ANY if char == "." else ((ord(char), ord(char)),))
+            items, position = [[step]], position + 1
+        for found in items:
+            item, copies = len(steps), 1
+            steps.extend(found)
+    return alternatives
 
 
-def _repeat(source: str, position: int) -> tuple[str, int] | None:
-    """A repetition at a position, for Python, and where it ends; ``None`` for none.
+def _repeat(source: str, position: int) -> tuple[int, int | None, int] | None:
+    """A repetition at a position: its least and its most, and where it ends; ``None`` for none.
 
     Raises:
         _RefusedError: Its counts are over 1000, or the second is the smaller.
     """
     char = source[position]
-    if char in "*?":
-        return char, position + 1
+    if char == "*":
+        return 0, None, position + 1
     match = _REPEAT.match(source, position) if char == "{" else None
     if match is None:
         return None
-    least, comma, most = match.groups()
-    lowest = int(least)
-    highest = lowest if comma is None else -1 if most is None else int(most)
-    if lowest > _MOST_REPEATS or highest > _MOST_REPEATS or lowest > highest >= 0:
+    least = int(match[1])
+    most = least if match[2] is None else None if match[3] is None else int(match[3])
+    if least > _MOST_REPEATS or (most is not None and not least <= most <= _MOST_REPEATS):
         raise _RefusedError
-    if comma is None:
-        return f"{{{lowest}}}", match.end()
-    return f"{{{lowest},{'' if highest < 0 else highest}}}", match.end()
+    return least, most, match.end()
 
 
-def _python_escape(source: str, position: int) -> tuple[list[str], int]:
-    """An escape of a Go regular expression, outside a class, as items for Python; and its end.
+def _copies(copies: int, least: int, most: int | None) -> int:
+    """How many copies of an item a repetition in braces makes, given those it already has.
+
+    Raises:
+        _RefusedError: They are over 1000, which Go refuses.
+    """
+    if most == 0:
+        return 1
+    copies *= (least if most is None else most) or 1
+    if copies > _MOST_REPEATS:
+        raise _RefusedError
+    return copies
+
+
+def _repeated(steps: list[_Step], least: int, most: int | None) -> list[_Step]:
+    """The steps of an item, repeated."""
+    if len(steps) == 1:
+        step = steps[0]
+        if step.assertion:
+            # It takes no character: it holds as often as it is asked, or need not.
+            return steps if least else []
+        if step.least == step.last == 1 and not step.endless:
+            last = max(least, 1) if most is None else most
+            return [replace(step, least=least, last=last, endless=most is None)]
+    size = len(steps) + 1
+    if most is None:
+        # A copy that can be passed over, and that leads back to where it starts.
+        return steps * least + [_Step(forks=(1, size + 1)), *steps, _Step(forks=(-size,))]
+    repeated = steps * least
+    for left in range(most - least, 0, -1):
+        repeated += [_Step(forks=(1, left * size)), *steps]
+    return repeated
+
+
+def _escape(source: str, position: int) -> tuple[list[list[_Step]], int]:
+    """An escape of a Go regular expression, outside a class, as items, and where it ends.
 
     As Go reads it: an assertion (``\\A``, ``\\b``, ``\\B``, ``\\z``), literal
     characters up to ``\\E`` or the end (``\\Q``), each an item, so that a
@@ -652,22 +780,21 @@ def _python_escape(source: str, position: int) -> tuple[list[str], int]:
     """
     letter = source[position + 1]
     if letter in _ASSERTIONS:
-        return [_ASSERTIONS[letter]], position + 2
+        return [[_Step(assertion=_ASSERTIONS[letter])]], position + 2
     if letter == "Q":
         end = source.find("\\E", position + 2)
         stop = len(source) if end < 0 else end
-        literals = [_literal(ord(char)) for char in source[position + 2 : stop]]
+        literals = [[_Step(((ord(char), ord(char)),))] for char in source[position + 2 : stop]]
         return literals, len(source) if end < 0 else end + 2
     group = _group(source, position)
     if group is not None:
-        ranges, position = group
-        return [_class_text(ranges, negated=False)], position
+        return [[_Step(group[0])]], group[1]
     code, position = _escape_code(source, position)
-    return [_literal(code)], position
+    return [[_Step(((code, code),))]], position
 
 
-def _python_class(source: str, position: int) -> tuple[str, int]:
-    """A class of a Go regular expression, from after its ``[``, for Python; and where it ends.
+def _class(source: str, position: int) -> tuple[Ranges, int]:
+    """A class of a Go regular expression, from after its ``[``, and where it ends.
 
     As Go reads it: a ``^`` first negates it, a ``]`` first stands for itself,
     a POSIX class (``[:alpha:]``), a Unicode or a Perl class is a set of its
@@ -710,7 +837,7 @@ def _python_class(source: str, position: int) -> tuple[str, int]:
             if high < low:
                 raise _RefusedError
         ranges.append((low, high))
-    return _class_text(tuple(ranges), negated=negated), position + 1
+    return (_complement(tuple(ranges)) if negated else tuple(ranges)), position + 1
 
 
 def _class_character(source: str, position: int) -> tuple[int, int]:
@@ -811,7 +938,7 @@ def _octal(source: str, position: int) -> bool:
 
 
 def _complement(ranges: Ranges) -> Ranges:
-    """Every character that is in none of the ranges, which are ASCII ones."""
+    """Every character that is in none of the ranges."""
     out = []
     start = 0
     for low, high in sorted(ranges):
@@ -820,17 +947,3 @@ def _complement(ranges: Ranges) -> Ranges:
         start = max(start, high + 1)
     out.append((start, _LAST))
     return tuple(out)
-
-
-def _class_text(ranges: Ranges, *, negated: bool) -> str:
-    """A class of Python's ``re`` that holds the ranges, or all but them."""
-    body = "".join(
-        _literal(low) if low == high else f"{_literal(low)}-{_literal(high)}"
-        for low, high in ranges
-    )
-    return f"[{'^' if negated else ''}{body}]"
-
-
-def _literal(code: int) -> str:
-    """A character in a Python regular expression, by its code point, in or outside a class."""
-    return f"\\U{code:08x}"
