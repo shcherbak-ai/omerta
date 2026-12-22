@@ -55,14 +55,15 @@ def main(argv: list[str] | None = None) -> int:
             _search(run)
         except OmertaError as failure:
             error = _explained(failure, given, run)
-    except SystemExit:  # --help and --version
-        return 0
+    except SystemExit:  # --help and --version, which argparse has written but not flushed
+        return 0 if _print("") else 2
     except Exception as failure:  # noqa: BLE001 - reported without its text, which may hold a value
         frame = traceback.extract_tb(failure.__traceback__)[-1]
         error = (
             f"omerta: unexpected {type(failure).__name__} at {Path(frame.filename).name}:"
             f"{frame.lineno}; please report it at {_ISSUES}\n"
         )
+    printed = True
     if run.findings and not run.args.quiet:
 
         @functools.cache
@@ -72,9 +73,10 @@ def main(argv: list[str] | None = None) -> int:
 
         line = json_line if run.args.json else text_line
         ordered = sorted(run.findings, key=sort_key)
-        _write(sys.stdout, "".join(line(each, hide) + "\n" for each in ordered))
+        printed = _print("".join(line(each, hide) + "\n" for each in ordered))
     if error is not None:
         _write(sys.stderr, error)
+    if error is not None or not printed:
         return 2
     return 1 if run.findings else 0
 
@@ -374,26 +376,45 @@ def _positive(text: str) -> int:
     return number
 
 
-def _write(stream: TextIO, text: str) -> None:
+def _print(text: str) -> bool:
+    """Write text to standard output, or an error, which says why not, to standard error.
+
+    Returns:
+        Whether nothing failed: a reader that wants no more is no failure.
+    """
+    failure = _write(sys.stdout, text)
+    if failure is not None:
+        _write(sys.stderr, f"omerta: standard output cannot be written ({failure.strerror})\n")
+    return failure is None
+
+
+def _write(stream: TextIO | None, text: str) -> OSError | None:
     """Write text to a stream in UTF-8, with ``\\n`` line ends, whatever its encoding.
 
-    A stream whose reader has gone (``omerta history | head``) takes nothing
-    more: the rest is dropped, and so is what Python would flush into it at exit.
+    A stream that is closed (``omerta history >&-``), which is ``None`` to
+    Python, or whose reader has gone (``omerta history | head``) takes nothing
+    more: the rest is dropped. After any failure, so is what Python would
+    flush into the stream at exit, which would fail again.
+
+    Returns:
+        The error, where the text could not be written for another reason.
     """
+    if stream is None:
+        return None
     buffer = getattr(stream, "buffer", None)
     try:
         if buffer is None:
             stream.write(text)
-            return
-        stream.flush()
-        buffer.write(text.encode("utf-8"))
-        buffer.flush()
+        else:
+            stream.flush()
+            buffer.write(text.encode("utf-8"))
+            buffer.flush()
     except OSError as error:
-        if not _reader_gone(error):
-            raise
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, stream.fileno())
         os.close(devnull)
+        return None if _reader_gone(error) else error
+    return None
 
 
 def _reader_gone(error: OSError) -> bool:

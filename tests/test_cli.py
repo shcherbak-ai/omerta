@@ -461,13 +461,70 @@ def test_a_stream_whose_reader_has_gone_takes_nothing_more(
     ("error", "windows"),
     [(OSError(errno.EINVAL, "Invalid argument"), False), (OSError(errno.EIO, "I/O error"), True)],
 )
-def test_another_failure_to_write_is_raised(
+def test_another_failure_to_write_is_returned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError, windows: bool
 ):
     monkeypatch.setattr(cli, "WINDOWS", windows)
-    with (tmp_path / "out.txt").open("wb") as file, pytest.raises(OSError) as raised:
-        cli._write(_GonePipe(file.fileno(), error), "a.py:1: K (from .env)\n")
-    assert raised.value is error
+    target = tmp_path / "out.txt"
+    with target.open("wb") as file:
+        assert cli._write(_GonePipe(file.fileno(), error), "a.py:1: K (from .env)\n") is error
+        # What Python would flush into the stream at exit does not fail again.
+        os.write(file.fileno(), b"a.py:1: K (from .env)\n")
+    assert target.read_bytes() == b""
+
+
+def _repository_with_a_finding_and_an_error(repo: Repo) -> None:
+    """Staged: a file with a value, and one after it whose object is missing."""
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    blob = repo.blob(f"{_KEY}\n")
+    repo.index_info(("100644", blob, 0, b"a.py"), ("100644", "1" * 40, 0, b"b.py"))
+
+
+def test_a_closed_standard_output_takes_nothing_and_fails_nothing(
+    omerta, repo: Repo, monkeypatch: pytest.MonkeyPatch
+):
+    _repository_with_a_finding_and_an_error(repo)
+    # As Python has it after `omerta check >&-`.
+    monkeypatch.setattr(sys, "stdout", None)
+    assert omerta("check", "c.py", cwd=repo.path).code == 0
+    found = omerta("check", "a.py", cwd=repo.path)
+    assert (found.code, found.out, found.err) == (1, "", "")
+    both = omerta("check", "--all", cwd=repo.path)
+    assert (both.code, both.err) == (2, f"omerta: git object {'1' * 40} cannot be read\n")
+    monkeypatch.setattr(sys, "stderr", None)
+    assert omerta("check", "--all", cwd=repo.path).code == 2
+    assert omerta("check", "--unknown", cwd=repo.path).code == 2
+    assert omerta("--version", cwd=repo.path).code == 0
+
+
+def test_a_standard_output_that_cannot_be_written_is_an_error_before_the_pending_one(
+    omerta, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _repository_with_a_finding_and_an_error(repo)
+    full = OSError(errno.ENOSPC, "No space left on device")
+    failed = "omerta: standard output cannot be written (No space left on device)\n"
+    with (tmp_path / "out.txt").open("wb") as file:
+        monkeypatch.setattr(sys, "stdout", _GonePipe(file.fileno(), full))
+        found = omerta("check", "a.py", cwd=repo.path)
+        both = omerta("check", "--all", cwd=repo.path)
+        quiet = omerta("check", "-q", "a.py", cwd=repo.path)
+        version = omerta("--version", cwd=repo.path)
+        monkeypatch.setattr(sys, "stderr", _GonePipe(file.fileno(), full))
+        silent = omerta("check", "a.py", cwd=repo.path)
+    assert (found.code, found.err) == (2, failed)
+    assert (both.code, both.err) == (2, f"{failed}omerta: git object {'1' * 40} cannot be read\n")
+    assert (quiet.code, quiet.err) == (1, "")
+    assert (version.code, version.err) == (2, failed)
+    assert (silent.code, silent.err) == (2, "")
+
+
+def test_an_error_that_cannot_be_written_leaves_the_exit_code(
+    omerta, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with (tmp_path / "err.txt").open("wb") as file:
+        full = OSError(errno.ENOSPC, "No space left on device")
+        monkeypatch.setattr(sys, "stderr", _GonePipe(file.fileno(), full))
+        assert omerta("check", "--unknown", cwd=repo.path).code == 2
 
 
 def test_findings_to_a_reader_that_stops_early_end_the_run_quietly(repo: Repo):
