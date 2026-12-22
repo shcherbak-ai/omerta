@@ -11,6 +11,7 @@ import codecs
 import os
 import re
 from pathlib import Path
+from typing import BinaryIO
 
 from omerta import envfiles
 from omerta.config import Settings
@@ -95,37 +96,85 @@ def builds(
 _WORD_END = re.compile(r"[\t\v\f\r ]+")
 
 
+# What `\s` is in the regular expression that BuildKit reads a directive with.
+_DIRECTIVE_SPACES = "\t\n\f\r "
+
+# The parser directives that BuildKit knows.
+_DIRECTIVES = ("check", "escape", "syntax")
+
+
 def _starts_a_build(path: Path | None) -> bool:
     """Whether a file named like a Dockerfile can be one: its first instruction is FROM or ARG.
 
     ``None``, a name that leads to no file where BuildKit reads it
     (:func:`_resolved`), is none. Docker refuses any other first instruction
     (``no build stage in current context``), an unknown word, or an empty
-    file, so a note (``Dockerfile.md``) or an empty file is no build. Its
-    lines are read as BuildKit's parser reads them: a line of 64 KiB or more
-    ends the reading (``file with no instructions``), a byte order mark is
-    taken off the first, Go's spaces (a no-break space too) are trimmed off
-    each end, blank lines and comments, parser directives among them, come
-    first, and the word ends at an ASCII space only (Docker refuses ``FROM\\``).
-    A file that cannot be read is taken to be one, so that its build is still
-    checked.
+    file, so a note (``Dockerfile.md``) or an empty file is no build. The
+    instruction is read as BuildKit's parser reads it
+    (:func:`_first_instruction`): Go's spaces (a no-break space too) are
+    trimmed off each end, and the word ends at an ASCII space only. A file that
+    cannot be read is taken to be one, so that its build is still checked.
     """
     if path is None:
         return False
     try:
         with path.open("rb") as file:
-            first = True
-            while line := file.readline(LONGEST_LINE + 1):
-                if len(line) > LONGEST_LINE and not line.endswith(b"\n"):
-                    return False
-                if first:
-                    line, first = line.removeprefix(codecs.BOM_UTF8), False
-                text = line.decode("utf-8", "surrogateescape").strip(GO_SPACES)
-                if text and not text.startswith("#"):
-                    return _WORD_END.split(text, maxsplit=1)[0].lower() in ("from", "arg")
+            instruction = _first_instruction(file)
     except OSError:
         return True
-    return False
+    text = instruction.decode("utf-8", "surrogateescape").strip(GO_SPACES)
+    return _WORD_END.split(text, maxsplit=1)[0].lower() in ("from", "arg")
+
+
+def _first_instruction(file: BinaryIO) -> bytes:
+    """The first instruction of a Dockerfile, its lines joined, as BuildKit's parser reads it.
+
+    A byte order mark is taken off the first line, and blank lines and comments
+    are passed over, ahead of the instruction and between its lines. A line
+    that ends in one ``\\``, spaces and tabs after it aside, goes on in the
+    next, which is added as it is: ``FROM\\`` and ``  scratch`` make
+    ``FROM  scratch``, while ``FROM\\`` and ``scratch`` make a word that Docker
+    refuses. A directive ahead of every other line (``# escape=```) makes the
+    character a backtick.
+
+    Returns:
+        The instruction, empty where there is none, or where Docker refuses
+        the file over a line of 64 KiB or more up to there, a directive given
+        twice, or an escape that is neither ``\\`` nor a backtick.
+    """
+    escape = "\\"
+    # The directives read so far, until a line that is none.
+    directives: set[str] | None = set()
+    instruction = b""
+    first = True
+    while line := file.readline(LONGEST_LINE + 1):
+        if len(line) > LONGEST_LINE and not line.endswith(b"\n"):
+            return b""
+        if first:
+            line, first = line.removeprefix(codecs.BOM_UTF8), False
+        line = line.rstrip(b"\r\n")
+        text = line.decode("utf-8", "surrogateescape").lstrip(GO_SPACES)
+        if directives is not None:
+            name, _, value = text.removeprefix("#").lstrip(GO_SPACES).partition("=")
+            name = name.rstrip(_DIRECTIVE_SPACES).lower()
+            if not text.startswith("#") or name not in _DIRECTIVES or not value:
+                directives = None
+            elif name in directives:
+                return b""
+            else:
+                directives.add(name)
+                if name == "escape":
+                    escape = value.strip(_DIRECTIVE_SPACES)
+                    if escape not in ("\\", "`"):
+                        return b""
+        if not text or text.startswith("#"):
+            continue
+        bare = line.rstrip(b" \t")
+        character = escape.encode()
+        if not bare.endswith(character) or bare.endswith(character * 2):
+            return instruction + line
+        instruction += bare[:-1]
+    return instruction
 
 
 def _spelled(top: Path, path: str) -> bool:

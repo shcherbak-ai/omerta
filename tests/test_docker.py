@@ -643,7 +643,6 @@ def test_other_files_are_no_dockerfiles(name: str):
         (b"ONBUILD RUN x\nFROM scratch\n", False),
         (b"# Notes on the Dockerfile\n\nBuild it with docker build.\n", False),
         (b"FROMX scratch\n", False),
-        (b"FROM\\\n  scratch\n", False),
         (b"# only a comment\n\n", False),
         (b"ARG X=1\nFROM scratch\n", True),
         (b"from scratch\n", True),
@@ -656,6 +655,39 @@ def test_other_files_are_no_dockerfiles(name: str):
         (b"\xc2\xa0FROM scratch\n", True),
         # A byte order mark counts on the first line only.
         (b"# note\n\xef\xbb\xbfFROM scratch\n", False),
+        # A line that ends in one `\` goes on in the next, which is added as it is.
+        (b"FROM\\\n  scratch\n", True),
+        (b"FROM\\\nscratch\n", False),
+        (b"FR\\\nOM scratch\n", True),
+        (b"FR\\\n  OM scratch\n", False),
+        (b"\\\nFROM scratch\n", True),
+        (b"ARG\\\n  X=1\nFROM scratch\n", True),
+        (b"LABEL\\\n a=b\nFROM scratch\n", False),
+        (b"FROM\\ \t\r\n  scratch\r\n", True),
+        (b"FROM\\\xc2\xa0\n  scratch\n", False),
+        (b"FROM\\\\\n  scratch\n", False),
+        (b"FROM\\", True),
+        (b"\\", False),
+        # Comments and blank lines are passed over there too.
+        (b"FROM\\\n# c \\\n\n  scratch\n", True),
+        (b"FROM\\\n\xc2\xa0# c\n\xc2\xa0\n  scratch\n", True),
+        (b"FROM\\\n\xc2\xa0scratch\n", False),
+        # A no-break space of two lines is one.
+        (b"\xc2\\\n\xa0FROM scratch\n", True),
+        # The `escape` directive makes it a backtick, ahead of every other line
+        # but another directive.
+        (b"# escape=`\nFROM`\n  scratch\n", True),
+        (b"# escape=`\nFROM\\\n  scratch\n", False),
+        (b"  #\xc2\xa0ESCAPE = ` \nFROM`\n  scratch\n", True),
+        (b"\xef\xbb\xbf# escape=`\nFROM`\n  scratch\n", True),
+        (b"# check=skip=all\n# escape=`\nFROM`\n  scratch\n", True),
+        (b"# note=x\n# escape=`\nFROM`\n  scratch\n", False),
+        (b"\n# escape=`\nFROM`\n  scratch\n", False),
+        (b"# escape=\nFROM\\\n  scratch\n", True),
+        # Docker refuses another escape, and a directive given twice.
+        (b"# escape=x\nFROM scratch\n", False),
+        (b"# escape= \nFROM scratch\n", False),
+        (b"# check=skip=all\n# check=skip=all\nFROM scratch\n", False),
     ],
 )
 def test_a_file_named_like_a_dockerfile_is_one_where_docker_could_build_it(
@@ -678,6 +710,12 @@ def test_a_line_of_64_kib_or_more_ends_what_docker_reads(tmp_path: Path):
     dockerfile.write_bytes(b" " * (65_535 - len(b"FROM scratch")) + b"FROM scratch\n")
     assert docker._starts_a_build(dockerfile)
     dockerfile.write_bytes(b" " * (65_536 - len(b"FROM scratch")) + b"FROM scratch\n")
+    assert not docker._starts_a_build(dockerfile)
+    # So does a line of the instruction's own: a comment of 65,535 bytes and a
+    # line end inside it builds, and one byte more does not.
+    dockerfile.write_bytes(b"FROM\\\n" + b"#" * 65_535 + b"\n  scratch\n")
+    assert docker._starts_a_build(dockerfile)
+    dockerfile.write_bytes(b"FROM\\\n" + b"#" * 65_536 + b"\n  scratch\n")
     assert not docker._starts_a_build(dockerfile)
     dockerfile.write_bytes(b"\x00" * (3 * 65_536))
     assert not docker._starts_a_build(dockerfile)
