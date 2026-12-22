@@ -409,6 +409,62 @@ def test_a_bare_repository_has_a_history_and_no_index(project: Repo, omerta, tmp
     assert omerta("check", "--all", cwd=tmp_path / "bare").code == 0
 
 
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_an_intent_to_add_an_env_file_leaves_it_a_source(
+    tmp_path: Path, omerta, monkeypatch: pytest.MonkeyPatch, object_format: str
+):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", object_format)
+    repo = Repo(tmp_path / "repo")
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    repo.write("app.py", f"{_KEY}\n")
+    repo.write(".env.empty", "")
+    repo.write("draft.py", f"{_KEY}\n")
+    repo.write(f"{_KEY}.txt", "x\n")
+    repo.add("app.py", ".env.empty")
+    # An empty file that is staged has the content that the index gives the others.
+    found = [".env.empty: tracked env file", "app.py:1: API_KEY (from .env)"]
+    assert omerta("check", cwd=repo.path).lines == found
+    repo.git("add", "-N", ".")
+    for args in ([], ["--all"], [".env", ".env.empty", "app.py", "draft.py"]):
+        assert omerta("check", *args, cwd=repo.path).lines == found
+    commit = repo.commit("app")
+    for args in ([], [".env", "draft.py"]):
+        assert omerta("check", *args, cwd=repo.path).code == 0
+    assert omerta("check", "--all", cwd=repo.path).lines == found
+    assert omerta("history", cwd=repo.path).lines == [
+        f"{commit} {line}"
+        for line in (".env.empty: tracked env file", "app.py: API_KEY (from .env)")
+    ]
+
+
+def test_an_intent_to_add_is_known_whatever_became_of_the_file(repo: Repo, omerta):
+    for name in (".env.a", ".env.b", ".env.c"):
+        repo.write(name, "" if name == ".env.b" else "X=1\n")
+    repo.add(".env.a", ".env.b")
+    repo.commit("env files")
+    # Over a file that the last commit has, with content and without, and a deleted one.
+    repo.git("rm", "-q", "--cached", ".env.a", ".env.b")
+    repo.git("add", "-N", ".")
+    (repo.path / ".env.c").unlink()
+    assert repo.git("ls-files").split() == [".env.a", ".env.b", ".env.c"]
+    assert omerta("check", "--all", cwd=repo.path).code == 0
+
+
+def test_an_env_file_that_commit_all_writes_after_an_intent_to_add_is_a_leak(
+    project: Repo, tmp_path: Path
+):
+    (project.path / "frontend").mkdir()
+    project.write(".gitignore", "")
+    project.git("add", "-N", ".env")
+    seen = tmp_path / "seen.txt"
+    _hook(project, seen)
+    # The index of `git commit` leaves the entry out, that of `git commit -a` has the file.
+    _commit_refused(project, project.path)
+    assert seen.read_text(encoding="utf-8") == "0\n" * 3
+    _commit_refused(project, project.path, "-a")
+    assert seen.read_text(encoding="utf-8") == ".env: tracked env file\n1\n" * 3
+
+
 def test_a_value_in_a_path_is_found_and_never_shown(project: Repo, omerta):
     project.write(".env.local", "BUCKET=acme-prod-data-7731\n")
     project.write("infra/acme-prod-data-7731.json", f'{{"key": "{_KEY}"}}\n')

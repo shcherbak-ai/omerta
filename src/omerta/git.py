@@ -27,6 +27,15 @@ REV_LIST_Z_VERSION = (2, 50)
 
 GITLINK = "160000"
 
+# The ID of the blob with no content, in SHA-1 and in SHA-256: an entry of
+# `git add -N` has it, as has one of an empty file.
+EMPTY_BLOBS = frozenset(
+    {
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+    }
+)
+
 _VERSION = re.compile(rb"git version (\d+)\.(\d+)(?:\.(\d+))?")
 _NULL = re.compile(r"0+")
 
@@ -237,7 +246,7 @@ class Git:
         return self.run("rev-parse", "--is-shallow-repository").strip() == b"true"
 
     def index(self) -> list[Entry]:
-        """The index entries."""
+        """The index entries, but those of ``git add -N``, which hold no content."""
         output = self.run("ls-files", "-s", "-z", "--full-name")
         entries = []
         for record in output.split(b"\0"):
@@ -245,21 +254,40 @@ class Git:
                 info, path = record.split(b"\t", 1)
                 mode, oid, stage = info.decode("ascii").split(" ")
                 entries.append(Entry(mode, oid, int(stage), path))
+        if any(entry.oid in EMPTY_BLOBS for entry in entries):
+            intended = self._intended_paths()
+            entries = [entry for entry in entries if entry.path not in intended]
         return entries
+
+    def _intended_paths(self) -> set[bytes]:
+        """The paths of ``git add -N`` (intent to add), whose entries ``git ls-files`` gives too.
+
+        They are those on which the staged changes differ when git is told to
+        show such an entry, as an empty file, and not to.
+        """
+        listings = []
+        for option in ("--ita-visible-in-index", "--ita-invisible-in-index"):
+            tokens = self._staged("--name-status", option)
+            listings.append(set(zip(tokens[::2], tokens[1::2], strict=True)))
+        shown, hidden = listings
+        return {path for _, path in shown ^ hidden}
 
     def staged_paths(self) -> set[bytes]:
         """The paths of the staged changes, but deletions."""
+        return set(self._staged("--name-only", "--diff-filter=ACMRTUXB"))
+
+    def _staged(self, *options: str) -> list[bytes]:
+        """The fields of ``git diff --cached``, which no setting of the user's changes."""
         output = self.run(
             "diff",
             "--cached",
-            "--name-only",
             "-z",
             "--no-renames",
             "--no-relative",
             "--no-color",
-            "--diff-filter=ACMRTUXB",
+            *options,
         )
-        return {path for path in output.split(b"\0") if path}
+        return output.split(b"\0")[:-1]
 
     def objects(self, oids: list[str], check: bool = False) -> Iterator[tuple[str, str, bytes]]:
         """Each object's ID, type and content, read once with ``git cat-file``.
