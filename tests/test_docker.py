@@ -371,30 +371,48 @@ def test_on_windows_a_target_without_a_drive_starts_from_the_link_s_folder(
     assert _read(tmp_path, ".dockerignore") is None
 
 
+def _incorrect_function() -> OSError:
+    """What os.readlink raises for anything read through ``\\\\wsl.localhost``, a link too."""
+    error = OSError(22, "Incorrect function")
+    error.winerror = 1
+    return error
+
+
+_WSL_LINK_REFUSED = (
+    "omerta: .dockerignore leads through a link made in WSL, which Docker's Windows "
+    "client refuses to read: check it from WSL, or replace the link with the file\n"
+)
+
+
 @pytest.mark.parametrize(
-    ("tag", "code", "err"),
+    ("refusal", "tag", "code", "err"),
     [
-        # A link made in WSL: Docker's Windows client fails the build on it.
-        (
-            dockercopy._WSL_LINK,
-            2,
-            "omerta: .dockerignore leads through a link made in WSL, which Docker's Windows "
-            "client refuses to read: check it from WSL, or replace the link with the file\n",
-        ),
+        # A link made in WSL on a Windows drive, for which os.readlink raises a
+        # ValueError: Docker's Windows client fails the build on it.
+        (ValueError("not a symbolic link"), dockercopy._WSL_LINK, 2, _WSL_LINK_REFUSED),
         # A file that OneDrive keeps (IO_REPARSE_TAG_CLOUD_6) is a file.
-        (0x9000601A, 0, ""),
+        (ValueError("not a symbolic link"), 0x9000601A, 0, ""),
+        # Among a distribution's own files (`\\wsl.localhost\...`), as Python
+        # 3.14 reads them there: a link, and a file.
+        (_incorrect_function(), dockercopy._WSL_LINK, 2, _WSL_LINK_REFUSED),
+        (_incorrect_function(), 0, 0, ""),
     ],
 )
 def test_on_windows_a_reparse_point_that_is_no_link_is_read_by_its_tag(
-    project: Repo, omerta, monkeypatch: pytest.MonkeyPatch, tag: int, code: int, err: str
+    project: Repo,
+    omerta,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: Exception,
+    tag: int,
+    code: int,
+    err: str,
 ):
-    # As Windows reports it: os.readlink refuses it with a ValueError.
     project.write(".dockerignore", ".env\n")
     readlink, lstat = os.readlink, os.lstat
 
     def refuse(path: Path) -> str:
         if Path(path).name == ".dockerignore":
-            raise ValueError("not a symbolic link")
+            raise refusal
         return readlink(path)
 
     def tagged(path: Path, **options: object) -> object:

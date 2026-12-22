@@ -296,8 +296,17 @@ def _listing(folder: Path) -> list[str]:
         return []
 
 
-# The reparse tag of a link made in WSL on a Windows drive (IO_REPARSE_TAG_LX_SYMLINK).
+# The reparse tag of a link made in WSL (IO_REPARSE_TAG_LX_SYMLINK).
 _WSL_LINK = 0xA000001D
+
+# What Windows answers for the target of anything among a WSL distribution's
+# own files, a link too, which it reads as a network share (ERROR_INVALID_FUNCTION).
+_INVALID_FUNCTION = 1
+
+
+def _made_in_wsl(path: Path) -> bool:
+    """Whether what is at a path is a link made in WSL, by its reparse tag."""
+    return getattr(os.lstat(path), "st_reparse_tag", 0) == _WSL_LINK
 
 
 def _link(path: Path) -> str | None:
@@ -307,19 +316,22 @@ def _link(path: Path) -> str | None:
     ``\\\\?\\``, so that ``C:\\x`` arrives as ``C:/x``, whose ``C:`` is in no folder.
 
     Raises:
-        WslLinkError: The path is a link made in WSL, whose target Python
-            cannot read on Windows, while Windows opens the file it leads
-            to, out of the folder too. Docker's Windows client fails the
-            build on one ("invalid file request").
+        WslLinkError: The path is a link made in WSL, on a Windows drive or
+            among the distribution's own files (``\\\\wsl.localhost\\...``),
+            whose target Python cannot read on Windows, while Windows opens
+            the file it leads to on a drive, out of the folder too. Docker's
+            Windows client fails the build on one ("invalid file request").
     """
     try:
         target = os.readlink(path)
-    except OSError:
+    except OSError as error:
+        if getattr(error, "winerror", 0) == _INVALID_FUNCTION and _made_in_wsl(path):
+            raise WslLinkError from None
         return None
     except ValueError:
         # Windows raises it for a reparse point that is neither a link nor a
         # junction: one made in WSL, or a file that OneDrive keeps, a file.
-        if getattr(os.lstat(path), "st_reparse_tag", 0) == _WSL_LINK:
+        if _made_in_wsl(path):
             raise WslLinkError from None
         return None
     return target.removeprefix("\\\\?\\").replace("\\", "/") if WINDOWS else target
