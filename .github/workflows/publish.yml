@@ -1,18 +1,20 @@
 name: Publish
 
-# After every CI run: the gate below publishes only a commit of main that a v*
-# tag points at. A release starts two runs, that of the push to main and that
+# After every CI run but a pull request's: the gate below publishes only a
+# commit of main that a v* tag points at. A release starts two runs, that of the push to main and that
 # of the tag, and either can publish it, so a tag pushed after main's run has
 # finished is still released. No branch filter: to one, a tag's run has the
 # tag's name for its branch, and `branches: [main]` would leave it out. Once
 # PyPI has the release, the last job makes its GitHub release.
 #
 # A workflow_run has the repository's secrets and token even when a fork's
-# pull request started the CI run. Nothing is checked out from that run or
-# published unless the gate finds a v* tag of this repository on its commit
-# and that commit on main, and the pypi environment accepts deployments from
-# main only: that is why zizmor's dangerous-triggers finding is ignored on the
-# trigger.
+# pull request started the CI run. The gate leaves a pull request's run out:
+# it tested the merge of the pull request, not the commit it names, so a
+# tagged commit whose own run failed would be published on the strength of
+# another tree. Nothing is checked out from a run or published unless the gate
+# finds a v* tag of this repository on its commit and that commit on main, and
+# the pypi environment accepts deployments from main only: that is why
+# zizmor's dangerous-triggers finding is ignored on the trigger.
 on:
   workflow_run:  # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
@@ -38,7 +40,9 @@ env:
 
 jobs:
   publish-gate:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
