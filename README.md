@@ -57,7 +57,7 @@ ignore = ["DB_HOST", "DB_USER"]
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/shcherbak-ai/omerta
-    rev: v0.2.0
+    rev: v0.3.0
     hooks:
       - id: omerta
 ```
@@ -77,7 +77,7 @@ If you give the hook `args`, end them with a double dash, as its own do. The sta
 ```bash
 #!/bin/sh
 # .husky/pre-commit, or .git/hooks/pre-commit (made executable)
-uvx omerta@0.2.0 check
+uvx omerta@0.3.0 check
 ```
 
 ```yaml
@@ -85,7 +85,7 @@ uvx omerta@0.2.0 check
 pre-commit:
   commands:
     omerta:
-      run: uvx omerta@0.2.0 check
+      run: uvx omerta@0.3.0 check
 ```
 
 In a Python project, `uv add --dev omerta`, and a local pre-commit hook:
@@ -125,8 +125,8 @@ jobs:
           fetch-depth: 0  # all of the history
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - run: uvx omerta@0.2.0 check --all
-      - run: uvx omerta@0.2.0 history
+      - run: uvx omerta@0.3.0 check --all
+      - run: uvx omerta@0.3.0 history
 ```
 
 ## Docker
@@ -160,7 +160,7 @@ hooks:
   - id: omerta-docker
 ```
 
-A CI checkout has no `.env` until a job writes one: there, run `uvx omerta@0.2.0 docker` after writing it and before `docker build`.
+A CI checkout has no `.env` until a job writes one: there, run `uvx omerta@0.3.0 docker` after writing it and before `docker build`.
 
 ## What it finds
 
