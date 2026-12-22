@@ -394,6 +394,47 @@ def test_git_must_be_on_path(omerta, repo: Repo, monkeypatch: pytest.MonkeyPatch
     assert (result.code, result.err) == (2, "omerta: git was not found on PATH\n")
 
 
+def _plant_git(folder: Path) -> None:
+    """Put a program named git in a folder, which fails wherever it is run."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("git", "git.exe"):
+        planted = folder / name
+        planted.write_bytes(b"#!/bin/sh\nexit 3\n")
+        planted.chmod(0o755)
+
+
+def test_a_git_where_omerta_starts_or_in_the_repository_is_not_run(
+    omerta, repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    repo.write("a.py", f"{_KEY}\n")
+    repo.add("a.py")
+    start, tools = tmp_path / "start", repo.path / "tools"
+    _plant_git(start)
+    _plant_git(tools)
+    (repo.path / "sub").mkdir()
+    real = os.environ["PATH"]
+    found = ["a.py:1: API_KEY (from .env)"]
+    for planted in (start, tools):
+        monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{real}")
+        result = omerta("-C", str(repo.path / "sub"), "check", "--all", cwd=start)
+        assert (result.lines, result.err) == (found, "")
+    result.assert_silent_about(_KEY)
+
+
+def test_a_git_in_the_folder_given_with_c_is_not_run_outside_a_repository_either(
+    omerta, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    folder, start = tmp_path / "folder", tmp_path / "start"
+    start.mkdir()
+    _plant_git(folder)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    result = omerta("-C", str(folder), "check", cwd=start)
+    assert result.code == 2
+    assert "not a git repository" in result.err
+
+
 def test_an_unexpected_error_is_reported_without_its_text(
     omerta, repo: Repo, monkeypatch: pytest.MonkeyPatch
 ):
@@ -561,6 +602,46 @@ def test_findings_go_to_stdout_and_errors_to_stderr(
     assert result.err == "omerta: stopped\n"
     quiet = omerta("check", "--quiet", cwd=repo.path)
     assert (quiet.code, quiet.out, quiet.err) == (2, "", "omerta: stopped\n")
+
+
+@pytest.mark.parametrize(
+    ("written", "form"),
+    [
+        ("made%20up%2F%C3%A9%20%22key%22", "url"),
+        ("made%20up%2f%c3%a9%20%22key%22", "url"),
+        ("made+up%2F%C3%A9+%22key%22", "url"),
+        ("made+up%2f%c3%a9+%22key%22", "url"),
+        (r"made up/\u00e9 \"key\"", "json"),
+        (r"made up\/\u00e9 \"key\"", "json"),
+        (r"made up/é \"key\"", "json"),
+        (r"made up\/é \"key\"", "json"),
+    ],
+)
+def test_a_url_and_a_json_form_is_found_at_its_line_however_it_is_escaped(
+    omerta, repo: Repo, written: str, form: str
+):
+    repo.write(".env", "KEY='made up/é \"key\"'\n")
+    repo.write("a.txt", f"one\ntwo\nx={written}\n")
+    repo.add("a.txt")
+    result = omerta("check", "--json", cwd=repo.path)
+    assert (result.code, [json.loads(line) for line in result.lines]) == (
+        1,
+        [{"path": "a.txt", "line": 3, "variable": "KEY", "env_file": ".env", "form": form}],
+    )
+    result.assert_silent_about(written)
+
+
+def test_encoded_and_no_encoded_override_the_configuration(omerta, repo: Repo):
+    repo.write(".env", "KEY=made-up/0123456789\n")
+    repo.write("a.txt", "made-up%2F0123456789\n")
+    repo.add("a.txt")
+    found = ["a.txt:1: KEY (from .env)"]
+    repo.write(".omerta.toml", "encoded = false\n")
+    assert omerta("check", cwd=repo.path).lines == []
+    assert omerta("check", "--encoded", cwd=repo.path).lines == found
+    repo.write(".omerta.toml", "encoded = true\n")
+    assert omerta("check", cwd=repo.path).lines == found
+    assert omerta("check", "--no-encoded", cwd=repo.path).lines == []
 
 
 def test_a_value_with_a_nul_is_found_where_it_is_whole(omerta, repo: Repo):
