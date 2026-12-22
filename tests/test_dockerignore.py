@@ -859,6 +859,9 @@ def _expression_and_path(draw: st.DrawFn) -> tuple[str, str, str]:
             written, meant = written + repeat, around % meant
             text *= draw(st.integers(0, 4))
         pattern, expected, path = pattern + written, expected + meant, path + text
+    if pattern.endswith("**/"):
+        # At the end of a pattern, it takes whatever is left.
+        expected = expected.removesuffix("(?:.*/)?") + ".*"
     if draw(st.integers(0, 3)) == 0:
         at = draw(st.integers(0, len(path) - 1))
         path = path[:at] + draw(st.sampled_from("ab/1._")) + path[at + 1 :]
