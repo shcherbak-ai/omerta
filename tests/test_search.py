@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from unittest import mock
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -130,6 +131,23 @@ def test_a_form_longer_than_hyperscan_takes_is_searched_for_whole():
     }
 
 
+def test_content_longer_than_hyperscan_scans_at_once_is_searched_whole(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Hyperscan's binding keeps a length in 32 bits: a window, with the longest
+    # literal that can start at its end, must stay below them.
+    assert search.WINDOW + LITERAL_LIMIT < 2**32
+    key = _KEY.encode()
+    matcher = Matcher([_target((b"0123", "url"), (key, "plain"))])
+    monkeypatch.setattr(search, "WINDOW", 10)
+    # Whole in a window, across the end of one or of several, at the very end,
+    # and with an earlier occurrence in the window before.
+    for start in range(45):
+        assert matcher.search(bytes(start) + key) == {0: Hit(start, "plain")}
+        assert matcher.search(bytes(start) + key + key) == {0: Hit(start, "plain")}
+    assert matcher.search(bytes(45) + key[:-1]) == {0: Hit(53, "url")}
+
+
 def test_with_nothing_to_search_for_nothing_is_found():
     assert Matcher([]).search(b"anything at all") == {}
     assert Matcher([_target((b"absent-value", "plain"))]).search(b"") == {}
@@ -211,12 +229,16 @@ def test_the_matcher_finds_what_a_search_of_every_form_finds(example: tuple[list
 
 
 # With literals of a few bytes, the forms of an example are longer than one, as
-# long as one and shorter, and several forms start with the same literal.
-@given(_example(), st.integers(1, 6))
-def test_the_matcher_finds_the_forms_longer_than_a_literal_as_it_finds_the_others(
-    example: tuple[list[Target], bytes], limit: int
+# long as one and shorter, and several forms start with the same literal. With
+# windows of a few bytes, occurrences are in one, in several and across them.
+@given(_example(), st.integers(1, 6), st.integers(1, 12))
+def test_the_matcher_finds_the_same_with_literals_and_windows_of_a_few_bytes(
+    example: tuple[list[Target], bytes], limit: int, window: int
 ):
-    with mock.patch.object(search, "LITERAL_LIMIT", limit):
+    with (
+        mock.patch.object(search, "LITERAL_LIMIT", limit),
+        mock.patch.object(search, "WINDOW", window),
+    ):
         _assert_found_as_by_a_search_of_every_form(*example)
 
 

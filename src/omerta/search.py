@@ -20,6 +20,12 @@ Occurrence = tuple[int, int, str]
 # its value: a few thousand characters of JSON pass it once percent-encoded.
 LITERAL_LIMIT = 16000
 
+# The bytes of content that Hyperscan is given at once, besides those of an
+# occurrence that starts in them. Its binding keeps the length in 32 bits: of
+# content of 4 GiB or more, it scans the first `length % 2**32` bytes only,
+# without an error.
+WINDOW = 2**30
+
 
 @dataclass(frozen=True)
 class Target:
@@ -95,7 +101,8 @@ class Matcher:
     search needs: a form's first end, less its length, is its first position.
     A form longer than Hyperscan takes (``LITERAL_LIMIT``) has its start as its
     literal: content without that start is without the form, and content with
-    it is searched for the whole form from there.
+    it is searched for the whole form from there. Content longer than Hyperscan
+    scans at once is given to it in windows (``WINDOW``).
     """
 
     def __init__(self, searched: list[Target]) -> None:
@@ -115,6 +122,7 @@ class Matcher:
                     started.setdefault(form[:LITERAL_LIMIT], []).append(numbers[form])
                 self._owners[numbers[form]].append((index, value, rank, kind))
         self._started = list(started.values())
+        self._longest = max(map(len, started), default=0)
         self._database = None
         if started:
             self._database = hyperscan.Database(mode=hyperscan.HS_MODE_BLOCK)
@@ -138,11 +146,20 @@ class Matcher:
             return {}
         ends: dict[int, int] = {}
 
+        window = 0
+
         def matched(literal: int, start: int, end: int, *_: object) -> None:
             """Note where a literal first ends (its flags and context are not used)."""
-            ends.setdefault(literal, end)
+            ends.setdefault(literal, window + end)
 
-        self._database.scan(data, match_event_handler=matched)
+        # Each window goes on past its end by the longest literal less a byte, so
+        # that it holds whole every occurrence that starts in it: a literal's
+        # first occurrence is in the first window that has one. A slice that is
+        # all of the content, as nearly every one is, is no copy.
+        for window in range(0, len(data), WINDOW):
+            self._database.scan(
+                data[window : window + WINDOW + self._longest - 1], match_event_handler=matched
+            )
         found: dict[int, dict[int, Occurrence]] = {}
         for literal, end in ends.items():
             for form in self._started[literal]:
