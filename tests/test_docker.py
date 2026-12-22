@@ -712,14 +712,18 @@ def test_an_ignore_file_through_a_chain_of_linked_folders_leaves_nothing_out(rep
     repo.write("Dockerfile", "FROM scratch\n")
     repo.write("docker/rules", ".env\n")
     repo.write("docker/deep/notes", "")
-    chain = {".dockerignore": "conf/ig", "conf": "conf2", "conf2": "docker/deep"}
-    for link, target in {**chain, "docker/deep/ig": "../rules"}.items():
-        (repo.path / link).symlink_to(target)
+    # Windows follows a link to a folder only where the link says that it is one,
+    # which it has to be told for a target that is not there yet, and no target
+    # written with `/`.
+    folders = {"conf": "conf2", "conf2": "docker/deep"}
+    files = {".dockerignore": "conf/ig", "docker/deep/ig": "../rules"}
+    for link, target in (folders | files).items():
+        (repo.path / link).symlink_to(Path(target), target_is_directory=link in folders)
     assert (repo.path / ".dockerignore").read_text(encoding="utf-8") == ".env\n"
     assert omerta("docker", cwd=repo.path).lines == [".env: in the build context of Dockerfile"]
     # Without the link between them, both find docker/rules.
     (repo.path / "conf").unlink()
-    (repo.path / "conf").symlink_to("docker/deep")
+    (repo.path / "conf").symlink_to(Path("docker/deep"), target_is_directory=True)
     assert omerta("docker", cwd=repo.path).code == 0
 
 
