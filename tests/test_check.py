@@ -383,6 +383,32 @@ def test_a_hook_finds_the_env_files_of_the_root_wherever_it_runs(
     assert seen.read_text(encoding="utf-8") == found
 
 
+@pytest.mark.parametrize("args", [["check"], ["check", "--all"], ["history"], ["docker"]])
+def test_inside_the_git_directory_every_command_is_an_error(project: Repo, omerta, args):
+    project.write("app.py", f"{_KEY}\n")
+    project.write("Dockerfile", "FROM scratch\n")
+    project.add("app.py")
+    project.commit("app")
+    # Without a working tree, git has no root to give, and every check would pass.
+    result = omerta("-C", ".git/refs", *args, cwd=project.path)
+    assert (result.code, result.out) == (2, "")
+    assert result.err == (
+        "omerta: this folder is inside the repository's git directory, not in its working tree, "
+        "where the env files are\n"
+    )
+
+
+def test_a_bare_repository_has_a_history_and_no_index(project: Repo, omerta, tmp_path: Path):
+    project.write(".env.prod", "X=1\n")
+    project.add(".env.prod")
+    commit = project.commit("env")
+    project.git("clone", "-q", "--bare", str(project.path), str(tmp_path / "bare"))
+    assert omerta("history", cwd=tmp_path / "bare").lines == [
+        f"{commit} .env.prod: tracked env file"
+    ]
+    assert omerta("check", "--all", cwd=tmp_path / "bare").code == 0
+
+
 def test_a_value_in_a_path_is_found_and_never_shown(project: Repo, omerta):
     project.write(".env.local", "BUCKET=acme-prod-data-7731\n")
     project.write("infra/acme-prod-data-7731.json", f'{{"key": "{_KEY}"}}\n')

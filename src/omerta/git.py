@@ -163,8 +163,9 @@ class Git:
 
         Raises:
             OmertaError: git is too old, for any repository or for a partial
-                clone, the folder is in no repository, or ``GIT_INDEX_FILE``
-                names no file, which git would read as an empty index.
+                clone, the folder is in no repository or inside its git
+                directory, or ``GIT_INDEX_FILE`` names no file, which git would
+                read as an empty index.
         """
         match = _VERSION.search(self.run("version", cwd=self.folder))
         if match is None:
@@ -173,9 +174,16 @@ class Git:
         if self.version < MINIMUM_VERSION:
             raise OmertaError(f"git {_dotted(self.version)} is older than 2.31, which omerta needs")
         self._drop_git_dir()
-        cdup = self.run("rev-parse", "--show-cdup", cwd=self.folder)
-        cdup = cdup.decode("utf-8", "surrogateescape").strip()
-        self.top = os.path.normpath(os.path.join(self.folder, cdup))
+        where = self.run("rev-parse", "--is-bare-repository", "--show-cdup", cwd=self.folder)
+        bare, _, cdup = where.partition(b"\n")
+        if bare == b"false" and not cdup:
+            # The root itself has an empty line; no line is no working tree.
+            raise OmertaError(
+                "this folder is inside the repository's git directory, not in its working tree, "
+                "where the env files are"
+            )
+        climb = cdup.decode("utf-8", "surrogateescape").strip()
+        self.top = os.path.normpath(os.path.join(self.folder, climb))
         if _inside(self.executable, self.top):
             raise OmertaError("the git found on PATH is inside the repository, which omerta checks")
         index = self.env.get("GIT_INDEX_FILE")

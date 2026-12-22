@@ -199,6 +199,26 @@ def test_a_git_dir_of_another_repository_is_kept(
         assert [entry.path for entry in git.index()] == [b"app.py"]
 
 
+def test_a_folder_inside_the_git_directory_is_an_error(repo: Repo, monkeypatch: pytest.MonkeyPatch):
+    _worktree(repo)
+    git_dir = repo.path / ".git"
+    for folder in (git_dir, git_dir / "refs", git_dir / "worktrees" / "linked"):
+        with pytest.raises(OmertaError, match="inside the repository's git directory"):
+            _git(repo, folder).open()
+    # As a hook of `git push` runs in the repository that it pushes to.
+    monkeypatch.setenv("GIT_DIR", ".")
+    with pytest.raises(OmertaError, match="inside the repository's git directory"):
+        _git(repo, git_dir).open()
+
+
+def test_a_git_directory_that_names_its_working_tree_leads_to_it(repo: Repo):
+    # As that of a submodule does.
+    repo.git("config", "core.worktree", "..")
+    git = _git(repo, repo.path / ".git" / "refs")
+    git.open()
+    assert os.path.samefile(git.top, repo.path)
+
+
 @pytest.mark.parametrize(
     ("output", "problem"),
     [
