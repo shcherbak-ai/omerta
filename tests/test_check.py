@@ -379,10 +379,10 @@ for folder, args in ((".", ["check"]), (".", ["-C", "frontend", "check"]), ("fro
 """
 
 
-def _hook(repo: Repo, seen: Path) -> None:
+def _hook(repo: Repo, seen: Path, run: str = _HOOK) -> None:
     """A pre-commit hook that writes what omerta finds to ``seen``, and refuses the commit."""
     script = seen.with_suffix(".py")
-    script.write_text(_HOOK, encoding="utf-8")
+    script.write_text(run, encoding="utf-8")
     hook = repo.path / ".git" / "hooks" / "pre-commit"
     hook.parent.mkdir(exist_ok=True)
     python, run, output = (Path(path).as_posix() for path in (sys.executable, script, seen))
@@ -424,6 +424,47 @@ def test_a_hook_finds_the_env_files_of_the_root_wherever_it_runs(
     assert seen.read_text(encoding="utf-8") == found
 
 
+@pytest.mark.parametrize(
+    ("linked", "problem"),
+    [
+        (False, "GIT_INDEX_FILE names the index of another repository than the one this"),
+        (True, "GIT_DIR names another repository than the one this folder is in"),
+    ],
+    ids=["main worktree", "linked worktree"],
+)
+def test_a_hook_cannot_check_a_repository_inside_the_one_that_commits(
+    project: Repo, tmp_path: Path, linked: bool, problem: str
+):
+    # As `omerta -C <submodule> check` in a hook of the repository that holds
+    # it: git's variables there are those of the commit. In a linked worktree,
+    # omerta would search the commit's index for the values of the submodule's
+    # env files.
+    project.commit("start")
+    folder = project.path
+    if linked:
+        folder = tmp_path / "linked"
+        project.git("worktree", "add", "-q", str(folder), "-b", "linked")
+    inner = Repo(folder / "vendor")
+    inner.write(".env", f"API_KEY={_KEY}\n")
+    inner.write("app.py", f"{_KEY}\n")
+    inner.add("app.py")
+    (folder / "a.js").write_text(f"{_KEY}\n", encoding="utf-8")
+    project.git("add", "a.js", cwd=folder)
+    seen = tmp_path / "seen.txt"
+    run = (
+        "from omerta.cli import main\n\n"
+        'print(main(["-C", "vendor", "check", "--all"]), flush=True)\n'
+    )
+    _hook(project, seen, run)
+    # With `-a`, git names the index by its whole path; a plain commit's
+    # `.git/index` is the inner repository's own, read from its root.
+    _commit_refused(project, folder, "-a")
+    output = seen.read_text(encoding="utf-8")
+    assert output.startswith(f"omerta: {problem}")
+    assert output.endswith("\n2\n")
+    assert _KEY not in output
+
+
 @pytest.mark.parametrize("args", [["check"], ["check", "--all"], ["history"], ["docker"]])
 def test_inside_the_git_directory_every_command_is_an_error(project: Repo, omerta, args):
     project.write("app.py", f"{_KEY}\n")
@@ -448,6 +489,15 @@ def test_a_bare_repository_has_a_history_and_no_index(project: Repo, omerta, tmp
         f"{commit} .env.prod: tracked env file"
     ]
     assert omerta("check", "--all", cwd=tmp_path / "bare").code == 0
+    # Its folder for a linked worktree has that worktree's index, and no env file.
+    project.git(
+        "worktree", "add", "-q", str(tmp_path / "linked"), "-b", "linked", cwd=tmp_path / "bare"
+    )
+    (tmp_path / "linked" / "app.py").write_text(f"{_KEY}\n", encoding="utf-8")
+    project.git("add", "app.py", cwd=tmp_path / "linked")
+    result = omerta("check", "--all", cwd=tmp_path / "bare" / "worktrees" / "linked")
+    assert (result.code, result.out) == (2, "")
+    assert "inside the repository's git directory" in result.err
 
 
 @pytest.mark.parametrize("object_format", ["sha1", "sha256"])

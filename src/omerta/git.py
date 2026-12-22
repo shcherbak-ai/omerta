@@ -188,8 +188,9 @@ class Git:
         self._drop_git_dir()
         where = self.run("rev-parse", "--is-bare-repository", "--show-cdup", cwd=self.folder)
         bare, _, cdup = where.partition(b"\n")
-        if bare == b"false" and not cdup:
-            # The root itself has an empty line; no line is no working tree.
+        # The root itself has an empty line; no line is no working tree. And to
+        # git, a bare repository's folder for a linked worktree is bare too.
+        if (bare == b"false" and not cdup) or (bare == b"true" and self._in_a_worktrees_folder()):
             raise OmertaError(
                 "this folder is inside the repository's git directory, not in its working tree, "
                 "where the env files are"
@@ -201,6 +202,12 @@ class Git:
         index = self.env.get("GIT_INDEX_FILE")
         if index and not os.path.isfile(os.path.join(self.top, index)):
             raise OmertaError(f"GIT_INDEX_FILE names {index}, which is not a file")
+        if index and self._of_another_repository(os.path.join(self.top, index)):
+            raise OmertaError(
+                "GIT_INDEX_FILE names the index of another repository than the one this folder "
+                "is in, as it does in a hook of the repository that holds this one: to check this "
+                "one, run omerta without the hook's GIT_INDEX_FILE"
+            )
         if self.version < NO_LAZY_FETCH_VERSION and self.is_partial_clone():
             raise OmertaError(
                 f"this repository is a partial clone, where git {_dotted(self.version)} can fetch "
@@ -213,7 +220,15 @@ class Git:
         In a linked worktree, and wherever ``.git`` is a file, ``git commit``
         gives its hooks ``GIT_DIR`` and no ``GIT_WORK_TREE``, and git then takes
         the folder it runs in for the root: from a subfolder, omerta would read
-        no env file of the root. One that names another repository is kept.
+        no env file of the root. In a folder of no repository, one is kept, as
+        git reads it.
+
+        Raises:
+            OmertaError: The folder is in another repository than ``GIT_DIR``
+                names, a submodule's in such a hook (``omerta -C sub check``):
+                git would take the folder for the root of the named one, and
+                omerta would search that one's index for the values of the
+                folder's env files.
         """
         if "GIT_DIR" not in self.env or "GIT_WORK_TREE" in self.env:
             return
@@ -224,8 +239,51 @@ class Git:
             found = Git(self.executable, self.folder, without).run(*command)
         except GitError:  # the folder is in no repository
             return
-        if _real(os.fsdecode(found.rstrip(b"\n"))) == _real(os.fsdecode(named.rstrip(b"\n"))):
-            self.env = without
+        if _real(os.fsdecode(found.rstrip(b"\n"))) != _real(os.fsdecode(named.rstrip(b"\n"))):
+            raise OmertaError(
+                "GIT_DIR names another repository than the one this folder is in, as it does in "
+                "a hook of the repository that holds this one: to check this one, run omerta "
+                "without the hook's GIT_DIR and GIT_INDEX_FILE"
+            )
+        self.env = without
+
+    def _in_a_worktrees_folder(self) -> bool:
+        """Whether the folder is in the git directory of a linked worktree.
+
+        It is that worktree's own folder in the repository (``worktrees/<name>``),
+        whose git directory is not the one that the worktrees share.
+        """
+        own, shared = self._git_directories()
+        return own != shared
+
+    def _git_directories(self) -> tuple[str, str]:
+        """The repository's git directory and the one that its worktrees share, as compared."""
+        command = ("rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir")
+        own, shared = self.run(*command, cwd=self.folder).splitlines()
+        return _real(os.fsdecode(own)), _real(os.fsdecode(shared))
+
+    def _of_another_repository(self, index: str) -> bool:
+        """Whether an index file is in the git directory of another repository.
+
+        In a hook, ``GIT_INDEX_FILE`` names the index of the repository that
+        commits, by its whole path for ``git commit -a``: for a repository
+        inside that one (``omerta -C vendor check``), omerta would search the
+        commit's index for the values of this one's env files. An index that
+        is in no git directory, as a tool keeps one of its own, is taken for
+        this repository's.
+        """
+        directories = self._git_directories()
+        if any(_inside(index, directory) for directory in directories):
+            return False
+        names = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+        plain = {name: value for name, value in self.env.items() if name not in names}
+        beside = Git(self.executable, os.path.dirname(os.path.realpath(index)), plain)
+        try:
+            where = beside.run("rev-parse", "--is-inside-git-dir", "--absolute-git-dir")
+        except GitError:  # in no repository
+            return False
+        inside, _, found = where.partition(b"\n")
+        return inside == b"true" and _real(os.fsdecode(found.rstrip(b"\n"))) not in directories
 
     def is_partial_clone(self) -> bool:
         """Whether the repository has a promisor remote, from which git fetches lazily.

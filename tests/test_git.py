@@ -182,7 +182,7 @@ def test_git_dir_is_dropped_where_git_finds_the_same_repository_without_it(
     assert git.env["GIT_DIR"] == git_dir
 
 
-def test_a_git_dir_of_another_repository_is_kept(
+def test_a_git_dir_is_kept_in_a_folder_of_no_repository(
     repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     repo.write("app.py", "x = 1\n")
@@ -190,14 +190,51 @@ def test_a_git_dir_of_another_repository_is_kept(
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     nowhere = tmp_path / "nowhere"
     nowhere.mkdir()
-    other = Repo(tmp_path / "other")
     monkeypatch.setenv("GIT_DIR", str(repo.path / ".git"))
-    # In another repository, and in none.
-    for folder in (other.path, nowhere):
-        git = _git(repo, folder)
+    git = _git(repo, nowhere)
+    git.open()
+    assert git.top == str(nowhere)
+    assert [entry.path for entry in git.index()] == [b"app.py"]
+
+
+def test_a_git_dir_of_another_repository_than_the_folders_is_an_error(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # git would take the folder for the root of the repository that GIT_DIR
+    # names: that one's index, and this one's env files.
+    other = Repo(tmp_path / "other")
+    (other.path / "sub").mkdir()
+    monkeypatch.setenv("GIT_DIR", str(repo.path / ".git"))
+    for folder in (other.path, other.path / "sub"):
+        with pytest.raises(OmertaError, match="GIT_DIR names another repository"):
+            _git(repo, folder).open()
+    # With GIT_WORK_TREE, git has the root from it, wherever it runs.
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo.path))
+    git = _git(repo, other.path)
+    git.open()
+    assert os.path.samefile(git.top, repo.path)
+
+
+def test_an_index_file_of_another_repository_is_an_error(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo.write("app.py", "x = 1\n")
+    repo.add("app.py")
+    own = repo.path / ".git" / "index"
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    # An index that a tool keeps, in the working tree or in no repository, is this one's.
+    for folder in (repo.path, tmp_path / "nowhere"):
+        folder.mkdir(exist_ok=True)
+        shutil.copy(own, folder / "an-index")
+        monkeypatch.setenv("GIT_INDEX_FILE", str(folder / "an-index"))
+        git = _git(repo)
         git.open()
-        assert git.top == str(folder)
         assert [entry.path for entry in git.index()] == [b"app.py"]
+    # As a hook of `git commit -a` has it, for a repository inside the one that commits.
+    monkeypatch.setenv("GIT_INDEX_FILE", str(own))
+    inner = Repo(repo.path / "vendor")
+    with pytest.raises(OmertaError, match="GIT_INDEX_FILE names the index of another repository"):
+        _git(repo, inner.path).open()
 
 
 def test_a_folder_inside_the_git_directory_is_an_error(repo: Repo, monkeypatch: pytest.MonkeyPatch):
@@ -210,6 +247,25 @@ def test_a_folder_inside_the_git_directory_is_an_error(repo: Repo, monkeypatch: 
     monkeypatch.setenv("GIT_DIR", ".")
     with pytest.raises(OmertaError, match="inside the repository's git directory"):
         _git(repo, git_dir).open()
+
+
+def test_a_bare_repositorys_folder_for_a_linked_worktree_is_an_error(repo: Repo, tmp_path: Path):
+    repo.commit("start")
+    bare = tmp_path / "bare.git"
+    repo.git("clone", "-q", "--bare", str(repo.path), str(bare))
+    repo.git("worktree", "add", "-q", str(tmp_path / "linked"), "-b", "linked", cwd=bare)
+    # git calls it bare, as the repository is, but it has the worktree's index.
+    for folder in (bare / "worktrees" / "linked", bare / "worktrees" / "linked" / "logs"):
+        with pytest.raises(OmertaError, match="inside the repository's git directory"):
+            _git(repo, folder).open()
+    # The repository's own folders are searched as a bare repository is.
+    for folder in (bare, bare / "worktrees", bare / "refs"):
+        git = _git(repo, folder)
+        git.open()
+        assert git.top == str(folder)
+    linked = _git(repo, tmp_path / "linked")
+    linked.open()
+    assert os.path.samefile(linked.top, tmp_path / "linked")
 
 
 def test_a_git_directory_that_names_its_working_tree_leads_to_it(repo: Repo):
