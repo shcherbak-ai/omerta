@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -11,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import Repo, link_folder
-from omerta import docker, dockerignore
+from omerta import docker, dockercopy, dockerignore
+from omerta.dockercopy import Copy, asked
 from omerta.errors import OmertaError
 
 _KEY = "sk-test-0123456789abcdef"
@@ -75,8 +77,11 @@ def test_the_dockerfile_s_own_ignore_file_takes_precedence_even_empty(project: R
     assert omerta("docker", cwd=project.path).code == 0
 
 
+_READLINK = os.readlink
+
+
 def _fake_links(monkeypatch: pytest.MonkeyPatch, root: Path, links: dict[str, str]) -> None:
-    """Have ``_link`` read the paths of ``links``, from ``root`` with ``/``, as links.
+    """Have ``os.readlink`` read the paths of ``links``, from ``root`` with ``/``, as links.
 
     For the cases that a machine without the right to make links (Windows) runs
     too. Each link is a file of its own on disk, so that its folder lists it.
@@ -85,11 +90,33 @@ def _fake_links(monkeypatch: pytest.MonkeyPatch, root: Path, links: dict[str, st
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).touch()
 
-    def link(path: Path) -> str | None:
-        inside = Path(path).is_relative_to(root)
-        return links.get(Path(path).relative_to(root).as_posix()) if inside else None
+    def readlink(path: Path) -> str:
+        inside = Path(path).relative_to(root).as_posix() if Path(path).is_relative_to(root) else ""
+        return links[inside] if inside in links else _READLINK(path)
 
-    monkeypatch.setattr(docker, "_link", link)
+    monkeypatch.setattr(os, "readlink", readlink)
+
+
+def _platform(monkeypatch: pytest.MonkeyPatch, windows: bool) -> None:
+    """Have omerta take the links and the patterns as Docker's client does on a platform."""
+    for module in (dockercopy, dockerignore):
+        monkeypatch.setattr(module, "WINDOWS", windows)
+
+
+def _read(root: Path, name: str) -> str | None:
+    """The file that BuildKit reads by a name that it asks for alone, from ``root`` with ``/``."""
+    found = Copy(root, [name]).file(name)
+    return None if found is None else found.relative_to(root).as_posix()
+
+
+# A chain of links to folders: from conf to conf2, and on to docker/deep.
+_CHAIN = {".dockerignore": "conf/ig", "conf": "conf2", "conf2": "docker/deep"}
+
+
+def _long_chain(links: int) -> dict[str, str]:
+    """An ignore file in a folder that is a link, with this many links after it."""
+    chain = {f"l{step}": f"l{step + 1}" for step in range(links)}
+    return {".dockerignore": "l0/common.dockerignore", **chain, f"l{links}": "docker"}
 
 
 # Each as Docker 29.9 builds it, from api/ with a Linux client: the file the
@@ -120,9 +147,59 @@ def _fake_links(monkeypatch: pytest.MonkeyPatch, root: Path, links: dict[str, st
         ({".dockerignore": "sub/../rules", "sub": "docker/deep"}, "rules"),
         ({".dockerignore": "sub/../common.dockerignore", "sub": "docker/deep"}, None),
         ({".dockerignore": "sub/../rules"}, "rules"),
+        # The builder takes one step along each link of a path at a time, and
+        # Linux the others: `conf/ig` is `conf2/ig`, whose `../rules` is
+        # `rules`, while the client sent docker/rules, where the links lead.
+        ({**_CHAIN, "docker/deep/ig": "../rules"}, None),
+        ({**_CHAIN, "conf": "docker/deep", "docker/deep/ig": "../rules"}, "docker/rules"),
+        ({**_CHAIN, "docker/deep/ig": "x"}, "docker/deep/x"),
+        # Linux goes up only from a folder that arrived: docker/deep did, for
+        # its ig, docker/other did not, so that the builder steps on itself.
+        ({**_CHAIN, "conf2": "docker/deep/../deep", "docker/deep/ig": "../rules"}, None),
+        (
+            {**_CHAIN, "conf2": "docker/other/../deep", "docker/deep/ig": "../rules"},
+            "docker/rules",
+        ),
+        (
+            {**_CHAIN, "conf2": "docker/deep/../deep", "docker/deep/ig": "../../docker"},
+            None,
+        ),
+        # An absolute target, or one above the folder, leads Linux out of the
+        # copy, and the builder steps on itself.
+        ({**_CHAIN, "conf2": "/docker/deep", "docker/deep/ig": "../rules"}, "docker/rules"),
+        ({**_CHAIN, "conf2": "../docker/deep", "docker/deep/ig": "../rules"}, "docker/rules"),
+        # Through a file, there is nothing for Linux, though a cleaned path has it.
+        ({".dockerignore": "rules/x/../../rules"}, None),
+        ({**_CHAIN, "conf2": "rules/../docker/deep", "docker/deep/ig": "/rules"}, None),
+        ({".dockerignore": "rules/../rules"}, "rules"),
+        # Linux follows 40 links at a time.
+        (_long_chain(40), "docker/common.dockerignore"),
+        (_long_chain(41), None),
+        # The client goes to `ig`, the builder up from where `ig` leads.
+        ({".dockerignore": "ig/../ig", "ig": "docker/common.dockerignore"}, None),
+        ({".dockerignore": "ig/../ig", "ig": "rules"}, "rules"),
+        # The client follows a link once, whatever comes after it in the path.
+        (
+            {
+                ".dockerignore": "conf/ig",
+                "conf": "docker",
+                "docker/ig": "../conf/common.dockerignore",
+            },
+            None,
+        ),
         # The client reads the target as a pattern, which does not match the file.
         ({".dockerignore": "r[1]"}, None),
         ({".dockerignore": "x[1]", "x[1]": "rules"}, None),
+        ({".dockerignore": "d[o]cker/rules"}, None),
+        # But it follows what the pattern matches: r1, a link that leads to the
+        # whole folder, or to another pattern, which matches the file.
+        ({".dockerignore": "r[1]", "r1": "."}, "r[1]"),
+        ({".dockerignore": "r[1]", "r1": "r[[]1]"}, "r[1]"),
+        ({".dockerignore": "r[1]", "r1": " r*"}, "r[1]"),
+        ({".dockerignore": "r[1]", "r1": "s*", "s1": "rules", "s2": "r[[]1]"}, "r[1]"),
+        ({".dockerignore": "r[1]", "r1": "rules"}, None),
+        # It fails on a pattern that is none, and nothing arrives.
+        ({".dockerignore": "r[1"}, None),
     ],
 )
 def test_an_ignore_file_s_links_are_followed_inside_its_folder(
@@ -133,6 +210,8 @@ def test_an_ignore_file_s_links_are_followed_inside_its_folder(
         "api/.dockerignore",
         "api/docker/common.dockerignore",
         "api/docker/deep/x",
+        "api/docker/other/x",
+        "api/docker/rules",
         "api/r[1]",
         "api/rules",
         "shared.dockerignore",
@@ -141,22 +220,93 @@ def test_an_ignore_file_s_links_are_followed_inside_its_folder(
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(".env\n", encoding="utf-8")
     _fake_links(monkeypatch, root, links)
-    for module in (docker, dockerignore):
-        monkeypatch.setattr(module, "WINDOWS", False)
-    found = docker._inside(root, ".dockerignore")
-    assert found == (None if expected is None else root.joinpath(*expected.split("/")))
+    _platform(monkeypatch, windows=False)
+    assert _read(root, ".dockerignore") == expected
+
+
+@pytest.mark.usefixtures("symlinks")
+def test_a_linked_folder_whose_name_does_not_match_itself_is_not_listed(tmp_path: Path):
+    # As Docker 29.9 builds them: the client does not follow x[1], whose name
+    # matches x1 alone, nor looks in it for what r[1] matches, which would lead
+    # it, by r1, to all that the builder needs.
+    (tmp_path / "r[1]").write_text(".env\n", encoding="utf-8")
+    for link, target in {".dockerignore": "x[1]/r[1]", "x[1]": ".", "r1": "/?[[]1]"}.items():
+        (tmp_path / link).symlink_to(target)
+    assert _read(tmp_path, ".dockerignore") is None
+    # Asked for by x1's target, both arrive.
+    (tmp_path / "x1").symlink_to("?[[]1]")
+    assert _read(tmp_path, ".dockerignore") == "r[1]"
 
 
 def test_a_long_chain_of_links_leads_to_no_ignore_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     (tmp_path / "end").write_text(".env\n", encoding="utf-8")
-    chain = {f"{step}": f"{step + 1}" for step in range(docker._LINKS - 1)}
-    chain[f"{docker._LINKS - 1}"] = "end"
+    chain = {f"{step}": f"{step + 1}" for step in range(dockercopy._LINKS - 1)}
+    chain[f"{dockercopy._LINKS - 1}"] = "end"
     _fake_links(monkeypatch, tmp_path, chain)
-    assert docker._inside(tmp_path, "0") == tmp_path / "end"
+    assert _read(tmp_path, "0") == "end"
     _fake_links(monkeypatch, tmp_path, {"start": "0", **chain})
-    assert docker._inside(tmp_path, "start") is None
+    assert _read(tmp_path, "start") is None
+
+
+def test_a_name_asked_for_beside_another_can_have_it_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # As Docker 29.9 builds them: BuildKit asks for the Dockerfile and its own
+    # ignore file at once, and each arrives where any of the patterns matches it.
+    (tmp_path / "r[1]").write_text("FROM scratch\n", encoding="utf-8")
+    _fake_links(monkeypatch, tmp_path, {"Dockerfile": "r[1]"})
+    assert Copy(tmp_path, asked("Dockerfile")).file("Dockerfile") is None
+    own = {"Dockerfile": "r[1]", "Dockerfile.dockerignore": "r[[]?]"}
+    _fake_links(monkeypatch, tmp_path, own)
+    assert Copy(tmp_path, asked("Dockerfile")).file("Dockerfile") == tmp_path / "r[1]"
+    # And a pattern that is none keeps both from arriving.
+    _fake_links(monkeypatch, tmp_path, {**own, "Dockerfile.dockerignore": "r[1"})
+    assert Copy(tmp_path, asked("Dockerfile")).file("Dockerfile") is None
+
+
+@pytest.mark.parametrize(
+    ("code", "winerror", "sent"),
+    [
+        # A loop of links, or a folder that may not be entered: the client fails.
+        (errno.ELOOP, 0, False),
+        (errno.EACCES, 0, False),
+        # Windows, over a name that no file can have (ERROR_INVALID_NAME).
+        (errno.EINVAL, dockercopy._INVALID_NAME, True),
+    ],
+)
+def test_a_name_that_cannot_be_looked_up_keeps_the_others_from_arriving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, winerror: int, sent: bool
+):
+    # As Docker 29.9 builds a loop: "too many levels of symbolic links".
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    _fake_links(monkeypatch, tmp_path, {"Dockerfile.dockerignore": "x"})
+    lstat = os.lstat
+
+    def refuse(path: Path, **options: object) -> object:
+        if Path(path).name == "x":
+            error = OSError(code, "Refused")
+            error.winerror = winerror
+            raise error
+        return lstat(path, **options)
+
+    monkeypatch.setattr(os, "lstat", refuse)
+    found = Copy(tmp_path, asked("Dockerfile")).file("Dockerfile")
+    assert found == (tmp_path / "Dockerfile" if sent else None)
+
+
+def test_a_link_to_a_name_that_omerta_cannot_match_is_an_error(
+    project: Repo, omerta, monkeypatch: pytest.MonkeyPatch
+):
+    _platform(monkeypatch, windows=False)
+    _fake_links(monkeypatch, project.path, {".dockerignore": "r\\pL"})
+    result = omerta("docker", cwd=project.path)
+    assert (result.code, result.out) == (2, "")
+    assert result.err == (
+        "omerta: .dockerignore leads to a name that omerta cannot match as Docker does, which "
+        "reads it as a pattern: it has a Unicode class (such as \\pL) or a byte order mark\n"
+    )
 
 
 # As Docker 29.9's Windows client builds them, from api/: it sends a target
@@ -168,19 +318,39 @@ def test_a_long_chain_of_links_leads_to_no_ignore_file(
         ("..\\shared.dockerignore", None),
         ("\\\\?\\C:\\elsewhere\\api\\docker\\common.dockerignore", None),
         ("C:/api/docker/common.dockerignore", None),
+        ("C:\\docker\\common.dockerignore", None),
+        # The drive stays through `..` for the client, and is a folder's name for the builder.
+        ("C:x\\..\\docker\\common.dockerignore", None),
+        ("C:x\\y", None),
+        # A pattern there too, which `\` separates.
+        ("docker\\r[1]", None),
+        ("d[o]cker\\r1", None),
     ],
 )
 def test_on_windows_a_link_s_target_is_read_as_docker_s_client_sends_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, expected: str | None
 ):
     root = tmp_path / "api"
-    for path in ("api/docker/common.dockerignore", "shared.dockerignore"):
+    for path in ("api/docker/common.dockerignore", "api/docker/r[1]", "shared.dockerignore"):
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(".env\n", encoding="utf-8")
     _fake_links(monkeypatch, root, {".dockerignore": target})
-    monkeypatch.setattr(docker, "WINDOWS", True)
-    found = docker._inside(root, ".dockerignore")
-    assert found == (None if expected is None else root.joinpath(*expected.split("/")))
+    _platform(monkeypatch, windows=True)
+    assert _read(root, ".dockerignore") == expected
+
+
+def test_on_windows_a_target_without_a_drive_starts_from_the_link_s_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # To Docker's client; the builder starts from the root of the copy.
+    for path in ("rules", "docker/rules"):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_text(".env\n", encoding="utf-8")
+    _platform(monkeypatch, windows=True)
+    _fake_links(monkeypatch, tmp_path, {".dockerignore": "\\rules"})
+    assert _read(tmp_path, ".dockerignore") == "rules"
+    _fake_links(monkeypatch, tmp_path, {".dockerignore": "docker\\ig", "docker/ig": "\\rules"})
+    assert _read(tmp_path, ".dockerignore") is None
 
 
 @pytest.mark.parametrize(
@@ -188,7 +358,7 @@ def test_on_windows_a_link_s_target_is_read_as_docker_s_client_sends_it(
     [
         # A link made in WSL: Docker's Windows client fails the build on it.
         (
-            docker._WSL_LINK,
+            dockercopy._WSL_LINK,
             2,
             "omerta: .dockerignore leads through a link made in WSL, which Docker's Windows "
             "client refuses to read: check it from WSL, or replace the link with the file\n",
@@ -438,17 +608,17 @@ def test_a_name_is_one_that_its_folder_lists_as_spelled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     (tmp_path / ".dockerignore").write_text(".env\n", encoding="utf-8")
-    assert docker._inside(tmp_path, ".dockerignore") == tmp_path / ".dockerignore"
+    assert _read(tmp_path, ".dockerignore") == ".dockerignore"
     # As Windows lists a folder whose file opens under another case too.
     listdir = os.listdir
     monkeypatch.setattr(os, "listdir", lambda path: [name.upper() for name in listdir(path)])
-    assert docker._inside(tmp_path, ".dockerignore") is None
+    assert _read(tmp_path, ".dockerignore") is None
 
     def refuse(path: Path) -> list[str]:
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(os, "listdir", refuse)
-    assert docker._inside(tmp_path, ".dockerignore") is None
+    assert _read(tmp_path, ".dockerignore") is None
 
 
 def test_a_configured_folder_is_taken_where_its_links_lead(repo: Repo, omerta, tmp_path: Path):
@@ -496,6 +666,25 @@ def test_a_dockerfile_that_links_up_is_read_inside_its_folder(repo: Repo, omerta
     (repo.path / "api" / "Dockerfile").symlink_to(Path("..", "recipe"))
     result = omerta("docker", cwd=repo.path)
     assert result.lines == ["api/.env: in the build context of api/Dockerfile"]
+
+
+@pytest.mark.usefixtures("symlinks")
+def test_an_ignore_file_through_a_chain_of_linked_folders_leaves_nothing_out(repo: Repo, omerta):
+    # As Docker 29.9 builds it: on disk, the links lead to docker/rules, while
+    # the builder looks for `rules`, which did not arrive, and copies the .env.
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    repo.write("Dockerfile", "FROM scratch\n")
+    repo.write("docker/rules", ".env\n")
+    repo.write("docker/deep/notes", "")
+    chain = {".dockerignore": "conf/ig", "conf": "conf2", "conf2": "docker/deep"}
+    for link, target in {**chain, "docker/deep/ig": "../rules"}.items():
+        (repo.path / link).symlink_to(target)
+    assert (repo.path / ".dockerignore").read_text(encoding="utf-8") == ".env\n"
+    assert omerta("docker", cwd=repo.path).lines == [".env: in the build context of Dockerfile"]
+    # Without the link between them, both find docker/rules.
+    (repo.path / "conf").unlink()
+    (repo.path / "conf").symlink_to("docker/deep")
+    assert omerta("docker", cwd=repo.path).code == 0
 
 
 def test_a_linked_dockerfile_s_target_is_cleaned_before_its_links_are_followed(

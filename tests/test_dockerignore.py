@@ -15,7 +15,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from omerta import dockerignore
-from omerta.dockerignore import Ignore, _clean, _compile, sends
+from omerta.dockerignore import Ignore, RefusedError, Sent, _compile, clean, names
 from omerta.errors import OmertaError
 
 
@@ -410,7 +410,15 @@ def test_elsewhere_a_drive_and_a_colon_are_characters():
     assert _left_out(["C:\\.env"], "C:.env")
 
 
-# Which files Docker sends for the name that BuildKit reads.
+# Which files Docker sends for the names that BuildKit reads.
+
+
+def _sends(path: str, *others: str) -> bool:
+    """Whether Docker's client sends a file that it is asked for by its path, beside others."""
+    try:
+        return Sent({path, *others}, [path.split("/")[0]]).holds(path)
+    except RefusedError:
+        return False
 
 
 # Each as Docker 29.9 builds it with a Linux client, as a `.dockerignore` that
@@ -439,20 +447,63 @@ def test_elsewhere_a_drive_and_a_colon_are_characters():
         ("r\\x", False),
         ("r\\d", False),
         ("r\\", False),
-        ("r\\pL", False),
     ],
 )
 def test_a_file_is_sent_where_its_name_read_as_a_pattern_matches_it(path: str, sent: bool):
-    assert sends(path) is sent
+    assert _sends(path) is sent
+
+
+def test_a_file_is_sent_where_any_of_the_patterns_matches_it():
+    # As Docker 29.9 builds them: each link's target is a pattern, and one that
+    # starts with `!` an exception to those before it, in the order of their
+    # bytes, where a space comes first.
+    assert _sends("r[1]", "r*")
+    assert _sends("d[1]/rules", "d*")
+    assert _sends("r[1]", ".")
+    assert not _sends("r[1]", "r1")
+    assert _sends("r[1]", " r*")
+    assert not _sends("r[1]", " r*", "!r[[]1]")
+    # It sends nothing where it refuses one of them.
+    assert not _sends("rules", "r[1")
+    # A path under another is left to that one's pattern.
+    assert _sends("docker/r[1]", "docker")
 
 
 def test_on_windows_a_file_is_sent_by_its_pattern_there(monkeypatch: pytest.MonkeyPatch):
     # As Docker 29.9's Windows client builds them, with `-f`.
     monkeypatch.setattr(dockerignore, "WINDOWS", True)
-    assert sends("a^b")
-    assert sends("docker/r{2}")
-    assert not sends("docker/r[1]")
-    assert not sends("!rules")
+    assert _sends("a^b")
+    assert _sends("docker/r{2}")
+    assert not _sends("docker/r[1]")
+    assert not _sends("!rules")
+
+
+# Each as Go's filepath.Match gives it: the names whose links Docker's client follows.
+@pytest.mark.parametrize(
+    ("pattern", "name", "matched"),
+    [
+        ("r[1]", "r1", True),
+        ("r[1]", "r[1]", False),
+        ("r*", "rules", True),
+        ("*s", "rules", True),
+        ("*l", "rules", False),
+        ("r*l*s", "rules", True),
+        ("r?les", "rules", True),
+        ("r?", "rules", False),
+        ("*", "rules", True),
+        ("r[!a]", "r!", True),
+        ("r[^a]", "rb", True),
+        ("r\\*", "r*", True),
+        ("r\\*", "rx", False),
+        # Literally, where patternmatcher's regular expression reads more in it.
+        ("r|x", "r", False),
+        ("r{2}*", "rr", False),
+        ("r{2}*", "r{2}s", True),
+        ("r[1", "r1", False),
+    ],
+)
+def test_a_name_matches_the_names_of_its_folder_as_a_glob(pattern: str, name: str, matched: bool):
+    assert names(pattern, name) is matched
 
 
 # Patterns that Docker refuses, and those that omerta does not match.
@@ -474,6 +525,8 @@ def test_on_windows_a_file_is_sent_by_its_pattern_there(monkeypatch: pytest.Monk
         "a[",
         "[\\",
         "*\\",
+        # Refused at the end of what it is checked with, `.`.
+        ".*[",
         # New refuses a lone exclamation mark, also as a `!/` cleaned.
         "!",
         "!/",
@@ -801,6 +854,12 @@ def test_a_pattern_without_double_stars_matches_what_its_glob_matches(case: tupl
     assert _compile(pattern, "/")(name) == _glob_match(pattern, name)
 
 
+@given(_glob_and_name())
+def test_a_name_matches_those_of_its_folder_as_its_glob_does(case: tuple[str, str]):
+    pattern, name = (text.replace("/", "x") for text in case)
+    assert names(pattern, name) == _glob_match(pattern, name)
+
+
 def test_a_class_that_matches_a_slash_is_tried_there_too():
     # Found by the property above: Go's filepath.Match would take `?` for the
     # class and fail on the `/` left; the regular expression tries `/`.
@@ -879,4 +938,4 @@ def test_a_path_is_cleaned_as_posixpath_normalises_it(path: str):
     # normpath keeps a leading `//`, which Go's Clean makes `/`.
     if path.startswith("//") and not path.startswith("///"):
         path = path[1:]
-    assert _clean(path) == posixpath.normpath(path)
+    assert clean(path) == posixpath.normpath(path)

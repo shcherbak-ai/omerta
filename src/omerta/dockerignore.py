@@ -25,6 +25,7 @@ once it is matched: omerta never guesses what a pattern leaves out.
 from __future__ import annotations
 
 import codecs
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -110,11 +111,17 @@ _ASSERTIONS = {"A": "^", "b": "b", "B": "B", "z": "$"}
 _UNDECODED = re.compile("[\ud800-\udfff]")
 
 
-class _RefusedError(Exception):
+class _PatternError(Exception):
+    """A pattern that cannot be matched, and its line in an ignore file."""
+
+    line = 0
+
+
+class RefusedError(_PatternError):
     """A pattern that Docker refuses."""
 
 
-class _UnsupportedError(Exception):
+class UnsupportedError(_PatternError):
     """A pattern that omerta cannot match as Docker does: one with a Unicode class or a BOM."""
 
 
@@ -129,8 +136,8 @@ class _Pattern:
     """Whether a path matches it.
 
     Raises:
-        _RefusedError: Go refuses its regular expression, built at the first call.
-        _UnsupportedError: Its regular expression has a Unicode class.
+        RefusedError: Go refuses its regular expression, built at the first call.
+        UnsupportedError: Its regular expression has a Unicode class.
     """
 
 
@@ -154,8 +161,10 @@ class Ignore:
         self._patterns: list[_Pattern] = []
         for number, text in _read(data, name):
             try:
+                if WINDOWS:
+                    _check_on_builder(text)
                 pattern = _compiled(text, number)
-            except (_RefusedError, _UnsupportedError) as error:
+            except _PatternError as error:
                 raise _failure(name, number, error) from None
             if pattern is not None:
                 self._patterns.append(pattern)
@@ -187,33 +196,15 @@ class Ignore:
         """
         parts = path.split("/")
         results: list[bool] | None = None
-        for depth in range(1, len(parts)):
-            folder = self._separator.join(parts[:depth])
-            left_out, results = self._match(folder, results)
-            if left_out and self._skips(folder):
-                return True
-        return self._match(self._separator.join(parts), results)[0]
-
-    def _match(self, path: str, above: list[bool] | None) -> tuple[bool, list[bool]]:
-        """Whether a path is left out, and which patterns match it, from those of its folder.
-
-        A pattern that matched the folder matches the path. Another is tried
-        only where it could change the outcome: an exclusion once the path is
-        left out, any other pattern while it is not.
-        """
-        left_out = False
-        matched = []
-        for index, pattern in enumerate(self._patterns):
-            match = above is not None and above[index]
-            if not match and pattern.exclusion == left_out:
-                try:
-                    match = pattern.matches(path)
-                except (_RefusedError, _UnsupportedError) as error:
-                    raise _failure(self._name, pattern.line, error) from None
-            matched.append(match)
-            if match:
-                left_out = not pattern.exclusion
-        return left_out, matched
+        try:
+            for depth in range(1, len(parts)):
+                folder = self._separator.join(parts[:depth])
+                left_out, results = _match(self._patterns, folder, results)
+                if left_out and self._skips(folder):
+                    return True
+            return _match(self._patterns, self._separator.join(parts), results)[0]
+        except _PatternError as error:
+            raise _failure(self._name, error.line, error) from None
 
     def _skips(self, folder: str) -> bool:
         """Whether BuildKit leaves a folder that is left out unentered."""
@@ -228,9 +219,85 @@ class Ignore:
         )
 
 
-def _failure(name: str, line: int, error: _RefusedError | _UnsupportedError) -> OmertaError:
+class Sent:
+    """What Docker's client sends of a folder for the names that BuildKit asks it for.
+
+    fsutil takes the names, and what their links lead to, for patterns
+    (``IncludePatterns``), and sends what they match: a file whose path has glob
+    characters arrives only where one of the patterns matches it, its own or
+    another (``r[1]`` matches ``r1`` alone, while ``r*`` matches ``r[1]``), and
+    one that starts with ``!`` or a space makes another pattern.
+
+    Args:
+        paths: The names and what they lead to, from the folder with ``/``,
+            ``.`` for the folder itself, which makes the client send all of it.
+        listed: The names that the folder lists, each of which the client matches.
+
+    Raises:
+        RefusedError: The client refuses a pattern, and sends nothing.
+        UnsupportedError: omerta cannot match a pattern as the client does.
+    """
+
+    def __init__(self, paths: set[str], listed: list[str]) -> None:
+        self._all = "." in paths
+        self._separator = "\\" if WINDOWS else "/"
+        # In the order of their bytes, less those under the one before.
+        texts: list[str] = []
+        for path in sorted(paths, key=os.fsencode):
+            if not texts or not path.startswith(f"{texts[-1]}/"):
+                texts.append(path)
+        compiled = [] if self._all else [_compiled(text, 0) for text in texts]
+        self._patterns = [pattern for pattern in compiled if pattern is not None]
+        for name in listed:
+            self.holds(name)
+
+    def holds(self, path: str) -> bool:
+        """Whether the client sends what is at a path from the folder, with ``/``.
+
+        Raises:
+            RefusedError: Docker's client refuses a pattern as it matches the path.
+            UnsupportedError: omerta cannot match a pattern as the client does.
+        """
+        parts = path.split("/")
+        matched, results = _match(self._patterns, parts[0], None)
+        for depth in range(2, len(parts) + 1):
+            part = self._separator.join(parts[:depth])
+            matched, results = _match(self._patterns, part, results)
+        return self._all or matched
+
+
+def _match(
+    patterns: list[_Pattern], path: str, above: list[bool] | None
+) -> tuple[bool, list[bool]]:
+    """Whether patterns match a path, and which of them do, from those that match its folder.
+
+    A pattern that matched the folder matches the path. Another is tried only
+    where it could change the outcome: an exclusion once the path is matched,
+    any other pattern while it is not.
+
+    Raises:
+        RefusedError: Docker refuses a pattern that is tried.
+        UnsupportedError: omerta cannot match a pattern that is tried as Docker does.
+    """
+    matched = False
+    results = []
+    for index, pattern in enumerate(patterns):
+        match = above is not None and above[index]
+        if not match and pattern.exclusion == matched:
+            try:
+                match = pattern.matches(path)
+            except _PatternError as error:
+                error.line = pattern.line
+                raise
+        results.append(match)
+        if match:
+            matched = not pattern.exclusion
+    return matched, results
+
+
+def _failure(name: str, line: int, error: _PatternError) -> OmertaError:
     """The error for a pattern at a line of an ignore file, which never shows the pattern."""
-    if isinstance(error, _RefusedError):
+    if isinstance(error, RefusedError):
         return OmertaError(f"{name}, line {line}: Docker refuses this pattern")
     return OmertaError(
         f"{name}, line {line}: omerta cannot match this pattern as Docker does: it has a "
@@ -267,7 +334,7 @@ def _read(data: bytes, name: str) -> list[tuple[int, str]]:
         if exception:
             pattern = pattern[1:].strip(GO_SPACES)
         if pattern:
-            pattern = _clean(pattern)
+            pattern = clean(pattern)
             if len(pattern) > 1 and pattern.startswith("/"):
                 pattern = pattern[1:]
         found.append((number, f"!{pattern}" if exception else pattern))
@@ -284,7 +351,7 @@ def _decode(raw: bytes) -> str | None:
         return None
 
 
-def _clean(path: str) -> str:
+def clean(path: str) -> str:
     """A path as Go's ``path.Clean`` makes it.
 
     Empty and ``.`` parts go, a ``..`` takes the part before it away, or
@@ -310,7 +377,7 @@ def _clean(path: str) -> str:
 def _clean_here(path: str) -> str:
     """A path as Go's ``filepath.Clean`` makes it on this platform."""
     if not WINDOWS:
-        return _clean(path)
+        return clean(path)
     # Go counts bytes, not characters. A lone surrogate is in a file's name only.
     cleaned = _clean_on_windows(path.encode("utf-8", "surrogatepass"))
     return cleaned.decode("utf-8", "surrogatepass")
@@ -410,83 +477,80 @@ def _volume(path: bytes) -> int:
     return len(path) if share < 0 else share
 
 
-def sends(path: str) -> bool:
-    """Whether Docker's client sends a file that BuildKit asks for by its path.
+def _check_on_builder(text: str) -> None:
+    """Check a pattern as the builder does before a Windows client has it, under Linux's rules.
 
-    BuildKit asks for a Dockerfile, an ignore file and what their links lead
-    to with patterns (fsutil's ``FollowPaths``), so that a name with glob
-    characters arrives only where, read as a pattern, it matches itself:
-    ``r[1]`` matches ``r1`` alone, while ``r*`` matches ``r*`` too, and one
-    that starts with ``!`` or a space is another pattern.
-
-    Args:
-        path: The file, or the link, from the folder that BuildKit reads, with ``/``.
+    Raises:
+        RefusedError: The builder refuses it, for a trailing ``\\`` for example.
     """
-    separator = "\\" if WINDOWS else "/"
-    text = _clean_here(path.strip(GO_SPACES))
-    try:
-        _check(text, escapes=not WINDOWS)
-        matches = _compile(text, separator)
-        return not text.startswith("!") and matches(path.replace("/", separator))
-    except (_RefusedError, _UnsupportedError):
-        return False
+    text = clean(text.strip(GO_SPACES))
+    if text == "!":
+        raise RefusedError
+    _glob(text.removeprefix("!"), ".", escapes=True)
 
 
 def _compiled(text: str, line: int) -> _Pattern | None:
     """A pattern as patternmatcher's ``New`` compiles it, or ``None`` where it is blank.
 
-    On Windows, the builder compiles it first, under Linux's rules, and
-    refuses what they refuse, such as a trailing ``\\``.
-
     Raises:
-        _RefusedError: Docker refuses the pattern.
-        _UnsupportedError: It has a byte order mark, which Go reads one way when it
+        RefusedError: Docker refuses the pattern.
+        UnsupportedError: It has a byte order mark, which Go reads one way when it
             compares the pattern as a string and another in a regular
             expression.
     """
     text = text.strip(GO_SPACES)
     if not text:
         return None
-    if WINDOWS:
-        on_builder = _clean(text)
-        if on_builder == "!":
-            raise _RefusedError
-        _check(on_builder.removeprefix("!"), escapes=True)
     text = _clean_here(text)
     exclusion = text.startswith("!")
     if exclusion:
         if text == "!":
-            raise _RefusedError
+            raise RefusedError
         text = text[1:]
     if "\ufeff" in text:
-        raise _UnsupportedError
-    _check(text, escapes=not WINDOWS)
+        raise UnsupportedError
+    # As patternmatcher checks it, only as far as Go gets in matching `.` to it.
+    _glob(text, ".", escapes=not WINDOWS)
     return _Pattern(text, exclusion, line, _compile(text, "\\" if WINDOWS else "/"))
 
 
-def _check(pattern: str, *, escapes: bool) -> None:
-    """Check a pattern as patternmatcher does, with Go's ``filepath.Match(pattern, ".")``.
+def names(pattern: str, name: str) -> bool:
+    """Whether a name of a path, read as a pattern, matches a name that a folder lists.
 
-    Go checks each part of the pattern between two stars as it matches it to
-    ``.``, and stops at the first that does not match: the parts after it go
+    fsutil follows a link for each (Go's ``filepath.Match``): a malformed one matches none.
+    """
+    try:
+        return _glob(pattern, name, escapes=not WINDOWS)
+    except RefusedError:
+        return False
+
+
+def _glob(pattern: str, name: str, *, escapes: bool) -> bool:
+    """Whether a pattern matches a name without a separator, as Go's ``filepath.Match`` does.
+
+    Go takes the pattern part by part, from star to star, each where it first
+    matches, and stops at the first that does not match: the parts after it go
     unchecked here, and are checked when the regular expression is built. A
     backslash escapes the character after it, but on Windows, where it is a
     separator (``escapes`` false).
 
     Raises:
-        _RefusedError: A part that is checked is malformed: a ``[`` without its
+        RefusedError: A part that is checked is malformed: a ``[`` without its
             ``]``, a class that is empty or starts or ends with ``-``, or an
             escaping ``\\`` at its end.
     """
-    name = "."
     while pattern:
         star, chunk, pattern = _scan_chunk(pattern, escapes)
         if star and not chunk:
-            return
-        rest = _match_chunk(chunk, name, escapes)
-        if rest is None or (rest and not pattern):
-            return
-        name = rest
+            return True
+        for skipped in range(len(name) + 1 if star else 1):
+            rest = _match_chunk(chunk, name[skipped:], escapes)
+            if rest is not None and (pattern or not rest):
+                name = rest
+                break
+        else:
+            return False
+    return not name
 
 
 def _scan_chunk(pattern: str, escapes: bool) -> tuple[bool, str, str]:
@@ -517,7 +581,7 @@ def _match_chunk(chunk: str, name: str, escapes: bool) -> str | None:
     The whole part is read, whether or not it matches.
 
     Raises:
-        _RefusedError: The part is malformed.
+        RefusedError: The part is malformed.
     """
     failed = False
     while chunk:
@@ -543,7 +607,7 @@ def _match_chunk(chunk: str, name: str, escapes: bool) -> str | None:
             chunk = chunk[1:]
             failed = failed or match == negated
         elif char == "?":
-            # A separator, which `?` does not match, is never in ".".
+            # A separator, which `?` does not match, is never in the name.
             if not failed:
                 name = name[1:]
             chunk = chunk[1:]
@@ -551,7 +615,7 @@ def _match_chunk(chunk: str, name: str, escapes: bool) -> str | None:
             if char == "\\" and escapes:
                 chunk = chunk[1:]
                 if not chunk:
-                    raise _RefusedError
+                    raise RefusedError
             if not failed:
                 failed = chunk[0] != name[0]
                 name = name[1:]
@@ -563,16 +627,16 @@ def _class_end(chunk: str, escapes: bool) -> tuple[str, str]:
     """A character of a class, unescaped, and the rest of the part after it.
 
     Raises:
-        _RefusedError: The class ends here, or the character is ``-`` or ``]``.
+        RefusedError: The class ends here, or the character is ``-`` or ``]``.
     """
     if not chunk or chunk[0] in "-]":
-        raise _RefusedError
+        raise RefusedError
     if chunk[0] == "\\" and escapes:
         chunk = chunk[1:]
         if not chunk:
-            raise _RefusedError
+            raise RefusedError
     if len(chunk) == 1:
-        raise _RefusedError
+        raise RefusedError
     return chunk[0], chunk[1:]
 
 
@@ -755,8 +819,8 @@ def _alternatives(source: str) -> list[list[_Step]]:
     empty ``\\Q\\E`` between two lets the second repeat the first.
 
     Raises:
-        _RefusedError: Go refuses it.
-        _UnsupportedError: It has a Unicode class (``\\pL``).
+        RefusedError: Go refuses it.
+        UnsupportedError: It has a Unicode class (``\\pL``).
     """
     steps: list[_Step] = []
     alternatives = [steps]
@@ -770,7 +834,7 @@ def _alternatives(source: str) -> list[list[_Step]]:
         if repeat is not None:
             least, most, position = repeat
             if after_repeat or item < 0:
-                raise _RefusedError
+                raise RefusedError
             if char == "{":
                 copies = _copies(copies, least, most)
             steps[item:] = _repeated(steps[item:], least, most)
@@ -811,7 +875,7 @@ def _repeat(source: str, position: int) -> tuple[int, int | None, int] | None:
     """A repetition at a position: its least and its most, and where it ends; ``None`` for none.
 
     Raises:
-        _RefusedError: Its counts are over 1000, or the second is the smaller.
+        RefusedError: Its counts are over 1000, or the second is the smaller.
     """
     char = source[position]
     if char == "*":
@@ -822,7 +886,7 @@ def _repeat(source: str, position: int) -> tuple[int, int | None, int] | None:
     least = int(match[1])
     most = least if match[2] is None else None if match[3] is None else int(match[3])
     if least > _MOST_REPEATS or (most is not None and not least <= most <= _MOST_REPEATS):
-        raise _RefusedError
+        raise RefusedError
     return least, most, match.end()
 
 
@@ -830,13 +894,13 @@ def _copies(copies: int, least: int, most: int | None) -> int:
     """How many copies of an item a repetition in braces makes, given those it already has.
 
     Raises:
-        _RefusedError: They are over 1000, which Go refuses.
+        RefusedError: They are over 1000, which Go refuses.
     """
     if most == 0:
         return 1
     copies *= (least if most is None else most) or 1
     if copies > _MOST_REPEATS:
-        raise _RefusedError
+        raise RefusedError
     return copies
 
 
@@ -869,8 +933,8 @@ def _escape(source: str, position: int) -> tuple[list[list[_Step]], int]:
     (``\\d``, ``\\s``, ``\\w`` and their capitals), or one character.
 
     Raises:
-        _RefusedError: Go refuses the escape.
-        _UnsupportedError: It is a Unicode class.
+        RefusedError: Go refuses the escape.
+        UnsupportedError: It is a Unicode class.
     """
     letter = source[position + 1]
     if letter in _ASSERTIONS:
@@ -896,9 +960,9 @@ def _class(source: str, position: int) -> tuple[Ranges, int]:
     stands for itself.
 
     Raises:
-        _RefusedError: The class has no ``]``, a range ends before it starts,
+        RefusedError: The class has no ``]``, a range ends before it starts,
             or Go refuses a class or an escape in it.
-        _UnsupportedError: It has a Unicode class.
+        UnsupportedError: It has a Unicode class.
     """
     negated = source.startswith("^", position)
     if negated:
@@ -907,7 +971,7 @@ def _class(source: str, position: int) -> tuple[Ranges, int]:
     first = True
     while True:
         if position == len(source):
-            raise _RefusedError
+            raise RefusedError
         if source[position] == "]" and not first:
             break
         first = False
@@ -929,7 +993,7 @@ def _class(source: str, position: int) -> tuple[Ranges, int]:
         ):
             high, position = _class_character(source, position + 1)
             if high < low:
-                raise _RefusedError
+                raise RefusedError
         ranges.append((low, high))
     return (_complement(tuple(ranges)) if negated else tuple(ranges)), position + 1
 
@@ -938,7 +1002,7 @@ def _class_character(source: str, position: int) -> tuple[int, int]:
     """A character of a class, as its code point, and where the next one starts.
 
     Raises:
-        _RefusedError: Go refuses its escape.
+        RefusedError: Go refuses its escape.
     """
     if source[position] == "\\":
         return _escape_code(source, position)
@@ -949,13 +1013,13 @@ def _posix(name: str) -> Ranges:
     """The characters of a POSIX class, such as ``[:alpha:]``, or of its negation ``[:^alpha:]``.
 
     Raises:
-        _RefusedError: Go knows no class of that name.
+        RefusedError: Go knows no class of that name.
     """
     inner = name[2:-2]
     negated = inner.startswith("^")
     ranges = _POSIX.get(inner[1:] if negated else inner)
     if ranges is None:
-        raise _RefusedError
+        raise RefusedError
     return _complement(ranges) if negated else ranges
 
 
@@ -963,8 +1027,8 @@ def _group(source: str, position: int) -> tuple[Ranges, int] | None:
     """A Perl class at a backslash, with where it ends; ``None`` for another escape.
 
     Raises:
-        _RefusedError: It is ``\\p`` or ``\\P`` with a name that Go refuses.
-        _UnsupportedError: It is a Unicode class.
+        RefusedError: It is ``\\p`` or ``\\P`` with a name that Go refuses.
+        UnsupportedError: It is a Unicode class.
     """
     letter = source[position + 1]
     if letter in "pP":
@@ -973,10 +1037,10 @@ def _group(source: str, position: int) -> tuple[Ranges, int] | None:
         if source[position + 2] == "{":
             end = source.find("}", position)
             if end < 0 or not source[position + 3 : end].removeprefix("^"):
-                raise _RefusedError
+                raise RefusedError
         elif source[position + 2] not in _UNICODE_LETTERS:
-            raise _RefusedError
-        raise _UnsupportedError
+            raise RefusedError
+        raise UnsupportedError
     ranges = _PERL.get(letter.lower())
     if ranges is None:
         return None
@@ -992,7 +1056,7 @@ def _escape_code(source: str, position: int) -> tuple[int, int]:
     or a C escape (``\\t``).
 
     Raises:
-        _RefusedError: Go refuses the escape: a non-ASCII character, a letter
+        RefusedError: Go refuses the escape: a non-ASCII character, a letter
             or digit that makes none of these, or a lone ``\\1`` to ``\\7``.
     """
     char = source[position + 1]
@@ -1001,7 +1065,7 @@ def _escape_code(source: str, position: int) -> tuple[int, int]:
         return ord(char), rest
     if char in "01234567":
         if char != "0" and not _octal(source, rest):
-            raise _RefusedError
+            raise RefusedError
         code = int(char)
         for _ in range(2):
             if not _octal(source, rest):
@@ -1014,16 +1078,16 @@ def _escape_code(source: str, position: int) -> tuple[int, int]:
         end = source.find("}", rest) if braced else rest + 2
         digits = source[rest + 1 : end] if braced else source[rest:end]
         if end < 0 or len(digits) < (1 if braced else 2):
-            raise _RefusedError
+            raise RefusedError
         if any(digit not in "0123456789abcdefABCDEF" for digit in digits):
-            raise _RefusedError
+            raise RefusedError
         code = int(digits, 16)
         if code > _LAST:
-            raise _RefusedError
+            raise RefusedError
         return code, end + 1 if braced else end
     if char in _C_ESCAPES:
         return _C_ESCAPES[char], rest
-    raise _RefusedError
+    raise RefusedError
 
 
 def _octal(source: str, position: int) -> bool:

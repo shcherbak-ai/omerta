@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import codecs
 import os
-import posixpath
 import re
 import unicodedata
 from pathlib import Path
@@ -17,9 +16,9 @@ from typing import BinaryIO
 
 from omerta import envfiles
 from omerta.config import Settings
-from omerta.dockerignore import GO_SPACES, LONGEST_LINE, Ignore, sends
+from omerta.dockercopy import Copy, WslLinkError, asked
+from omerta.dockerignore import GO_SPACES, LONGEST_LINE, Ignore, UnsupportedError
 from omerta.errors import OmertaError
-from omerta.git import WINDOWS
 from omerta.output import Finding, quote
 from omerta.patterns import is_template
 
@@ -50,7 +49,7 @@ def builds(
     Dockerfile does not count, as Docker reads no ``.gitignore``. A file named
     like one is one where Docker could build it (:func:`_starts_a_build`), be
     it a link that leads nowhere on disk but to a file where BuildKit reads it
-    (:func:`_resolved`); a file that the configuration names is one, whatever
+    (:func:`_read`); a file that the configuration names is one, whatever
     its name, its folder and its text.
 
     Args:
@@ -77,12 +76,12 @@ def builds(
     for folder in sorted(folders):
         for name in _names(top, top.joinpath(*folder.split("/")) if folder else top):
             path = f"{folder}/{name}" if folder else name
-            if is_dockerfile(name) and _starts_a_build(_resolved(top, folder, name)):
+            if is_dockerfile(name) and _starts_a_build(_read(top, folder, asked(name), name)):
                 found[path] = folder
     for dockerfile, folder in configured:
         beside, _, name = dockerfile.rpartition("/")
         on_disk = top.joinpath(*dockerfile.split("/")).is_file()
-        if not on_disk and _resolved(top, beside, name) is None:
+        if not on_disk and _read(top, beside, asked(name), name) is None:
             name = quote(os.fsencode(dockerfile))
             raise OmertaError(f"docker-contexts names {name}, which is no file of the working tree")
         # A folder that is not there yet, which a build step makes, holds no env file.
@@ -113,7 +112,7 @@ def _starts_a_build(path: Path | None) -> bool:
     """Whether a file named like a Dockerfile can be one: its first instruction is FROM or ARG.
 
     ``None``, a name that leads to no file where BuildKit reads it
-    (:func:`_resolved`), is none. Docker refuses any other first instruction
+    (:func:`_read`), is none. Docker refuses any other first instruction
     (``no build stage in current context``), an unknown word, or an empty
     file, so a note (``Dockerfile.md``) or an empty file is no build. The
     instruction is read as BuildKit's parser reads it
@@ -340,12 +339,16 @@ def _ignore(top: Path, dockerfile: str, folder: str) -> Ignore:
     """The ignore file of a build: the Dockerfile's own where there is one, else its context's.
 
     The Dockerfile's own takes precedence even where it is empty, as Docker
-    documents it. BuildKit reads each from the folder it is in, the
-    Dockerfile's and the context's (:func:`_resolved`).
+    documents it. BuildKit reads each from a copy of the folder it is in, the
+    Dockerfile's, which it asks for with the Dockerfile, and the context's
+    (:func:`_read`).
     """
     beside, _, name = dockerfile.rpartition("/")
-    for root, file in ((beside, f"{name}.dockerignore"), (folder, ".dockerignore")):
-        found = _resolved(top, root, file)
+    for root, file, wanted in (
+        (beside, f"{name}.dockerignore", asked(name)),
+        (folder, ".dockerignore", [".dockerignore"]),
+    ):
+        found = _read(top, root, wanted, file)
         if found is not None:
             quoted = quote(os.fsencode(f"{root}/{file}" if root else file))
             try:
@@ -356,113 +359,28 @@ def _ignore(top: Path, dockerfile: str, folder: str) -> Ignore:
     return Ignore(b"", ".dockerignore")
 
 
-def _resolved(top: Path, folder: str, name: str) -> Path | None:
-    """The file that a name in a folder of the working tree leads to, as BuildKit reads it there.
+def _read(top: Path, folder: str, wanted: list[str], name: str) -> Path | None:
+    """The file that BuildKit reads by a name in a folder of the working tree, or ``None``.
 
-    BuildKit reads a Dockerfile and an ignore file from a copy of the folder
-    they are in (:func:`_inside`).
-
-    Raises:
-        OmertaError: The name leads through a link made in WSL.
-    """
-    try:
-        return _inside(top.joinpath(*folder.split("/")) if folder else top, name)
-    except _WslLinkError:
-        path = quote(os.fsencode(f"{folder}/{name}" if folder else name))
-        raise OmertaError(
-            f"{path} leads through a link made in WSL, which Docker's Windows client "
-            "refuses to read: check it from WSL, or replace the link with the file"
-        ) from None
-
-
-# BuildKit gives up on a path after this many symbolic links (continuity's RootPath).
-_LINKS = 255
-
-
-def _inside(root: Path, name: str) -> Path | None:
-    """The file that a name in a folder leads to, as BuildKit reads it there, or ``None``.
-
-    BuildKit reads a Dockerfile or an ignore file from a copy of its folder,
-    out of which no link leads: ``..`` stops at the folder, and an absolute
-    target starts from it. A target is cleaned as text before any link in it
-    is followed, so that ``sub/../rules`` is ``rules`` wherever ``sub`` leads.
-    So a link that leads out of the folder, or through more than 255 links, or
-    to what is no file, leads to none, and for an ignore file the next one
-    counts. Each name is one that its folder lists, spelled as there
-    (:func:`_listed`), and each link and the file must be sent to the copy
-    (:func:`omerta.dockerignore.sends`). Docker's Windows client sends a target
-    with ``/`` for ``\\`` and without ``\\\\?\\``, so that ``C:\\x`` arrives as
-    ``C:/x``, whose ``C:`` is in no folder.
-    """
-    parts: list[str] = []
-    pending = [name]
-    links = 0
-    while pending:
-        parts.append(pending.pop(0))
-        target = _link(root.joinpath(*parts)) if _listed(root, parts) else None
-        if target is None:
-            continue
-        links += 1
-        if links > _LINKS or not sends("/".join(parts)):
-            return None
-        if WINDOWS:
-            target = target.removeprefix("\\\\?\\").replace("\\", "/")
-        if not target.startswith("/"):
-            target = "/".join([*parts[:-1], target])
-        cleaned = posixpath.normpath(f"/{target}")
-        pending = [part for part in cleaned.split("/") if part] + pending
-        parts = []
-    if not _listed(root, parts) or not sends("/".join(parts)):
-        return None
-    found = root.joinpath(*parts)
-    return found if found.is_file() else None
-
-
-def _listed(root: Path, parts: list[str]) -> bool:
-    """Whether each name of a path from a folder is one that its folder lists, spelled as there.
-
-    Docker's client sends each file under its name on disk, and BuildKit
-    asks for the name it reads, ``.dockerignore`` or a link's target, byte for
-    byte: on Windows and macOS, where ``.DOCKERIGNORE`` opens as
-    ``.dockerignore``, it is no ignore file, as Docker 29.9 builds show. A name
-    with a ``:``, which no Windows file has, is in no folder there, and is
-    never joined, which would read it as a drive.
-    """
-    folder = root
-    for part in parts:
-        try:
-            if part not in os.listdir(folder):
-                return False
-        except OSError:
-            return False
-        folder = folder / part
-    return True
-
-
-# The reparse tag of a link made in WSL on a Windows drive (IO_REPARSE_TAG_LX_SYMLINK).
-_WSL_LINK = 0xA000001D
-
-
-class _WslLinkError(Exception):
-    """A link made in WSL, which Windows reads through but Docker's Windows client refuses."""
-
-
-def _link(path: Path) -> str | None:
-    """The target of a symbolic link, or ``None`` where the path is no link, or nothing.
+    It reads a Dockerfile and an ignore file from a copy of the folder they are
+    in, which holds what the names that it asks for together (``wanted``) lead
+    to (:class:`omerta.dockercopy.Copy`).
 
     Raises:
-        _WslLinkError: The path is a link made in WSL, whose target Python
-            cannot read on Windows, while Windows opens the file it leads
-            to, out of the folder too. Docker's Windows client fails the
-            build on one ("invalid file request").
+        OmertaError: The names lead through a link made in WSL, or one that
+            omerta cannot match as Docker does.
     """
     try:
-        return os.readlink(path)
-    except OSError:
-        return None
-    except ValueError:
-        # Windows raises it for a reparse point that is neither a link nor a
-        # junction: one made in WSL, or a file that OneDrive keeps, a file.
-        if getattr(os.lstat(path), "st_reparse_tag", 0) == _WSL_LINK:
-            raise _WslLinkError from None
-        return None
+        return Copy(top.joinpath(*folder.split("/")) if folder else top, wanted).file(name)
+    except WslLinkError:
+        reason = (
+            "leads through a link made in WSL, which Docker's Windows client refuses to read: "
+            "check it from WSL, or replace the link with the file"
+        )
+    except UnsupportedError:
+        reason = (
+            "leads to a name that omerta cannot match as Docker does, which reads it as a "
+            "pattern: it has a Unicode class (such as \\pL) or a byte order mark"
+        )
+    path = quote(os.fsencode(f"{folder}/{name}" if folder else name))
+    raise OmertaError(f"{path} {reason}")
