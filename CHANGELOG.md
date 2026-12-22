@@ -10,13 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - A variable's name in a finding has a value of the env files replaced by that value's variable, as a path has: with `SERVICE=PAYMENTS_API`, a finding of `PAYMENTS_API_TOKEN` named it in full, and so showed the value of `SERVICE`; it is now `<SERVICE>_TOKEN`. If you read `variable` from `--json`, expect this form where a value is part of a name.
 - A pattern that ends in `/**` matches what is under the folder only, as in `.gitignore`: `secrets/**` matched a tracked file named `secrets`, which was reported as a tracked env file though it was never read for values. To have the file too, add a pattern of its own (`secrets`).
-- Inside the git directory (`.git`, `.git/hooks`, a linked worktree's folder in it), omerta ends with an error, exit code `2`. It took that folder for the root, read no env file there, and passed.
+- Inside the git directory (`.git`, `.git/hooks`, a linked worktree's folder in it, in a bare repository too), omerta ends with an error, exit code `2`. It took that folder for the root, read no env file there, and passed.
+- In a hook, `omerta -C vendor check` for a repository inside the one that commits, such as a submodule, is an error where git's variables name the committing repository: `GIT_DIR`, which a hook has in a linked worktree, and the `GIT_INDEX_FILE` of `git commit -a`. omerta searched the commit's index for the values of the inner repository's env files. To check the inner one from such a hook, run omerta without them: `env -u GIT_DIR -u GIT_INDEX_FILE omerta -C vendor check`.
+- An env file pattern of `--env-file` that cannot be read is a usage error, printed with the usage.
 - Every argument after the first `--` is a PATH, wherever the `--` is: `omerta -- check`, which ran `check`, is a usage error.
 
 ### Fixed
 
 Cases where a leak passed:
 
+- A file whose name starts with `-` and has an `h` among the letters that argparse reads as options, such as `-hello.txt` or `-qh`, printed the help where a hook passed it without `--`: nothing was searched, and the hook passed. `-h` is now the help only as an argument of its own, and such a name is a usage error.
 - In a hook of a linked worktree, `omerta -C frontend check`, or omerta run from a subfolder, read no env file of the root and passed a staged secret: `git commit` gives its hooks `GIT_DIR` alone there, with which git takes the folder it runs in for the root.
 - After `git add -N .env`, the env file counted as tracked and its values were no longer searched for, so that a key staged in another file passed. An entry of `git add -N` holds no content: its file stays a source, and nothing of it is reported.
 - With `diff.ignoreSubmodules` set to `all`, or `ignore = all` in `.gitmodules`, a value in the path of a submodule passed `check` and `history`.
@@ -26,7 +29,8 @@ Cases where a leak passed:
 - With a key given twice, a form that two of its values share, such as a URL with and without its trailing slash, counted for the first only: `omerta history` passed over a commit that wrote the second, or reported a value again that the replaced version already held.
 - `omerta docker` took a Dockerfile whose first instruction goes on in the next line (`FROM\` and an indented `scratch`) for a note, and passed.
 - `omerta docker` passed where a Dockerfile or a `.dockerignore` is a symbolic link that Docker follows otherwise than the disk does. It now follows the links as Docker's client, which sends the files, and its builder, which reads them, each do: a Dockerfile that links to `../recipe` is `recipe` in its own folder, a target is cleaned as text before its links are followed (`sub/../rules` is `rules`), and through a chain of links to folders the builder looks for the ignore file where the client did not send it, so that there is none.
-- A linked ignore file or Dockerfile whose name has glob characters counts only where Docker's client, which reads the names it is asked for as patterns, sends it: a `.dockerignore` that links to `r[1]` does not arrive, unless another name matches it. omerta took it for the ignore file and passed, or took a Dockerfile that Docker builds for none. A Dockerfile whose own ignore file links to a name that Docker refuses as a pattern (`r[1`) is no build, as Docker cannot build it.
+- A linked ignore file or Dockerfile whose name has glob characters counts only where Docker's client, which reads the names it is asked for as patterns, sends it: a `.dockerignore` that links to `r[1]` does not arrive, unless another name matches it. omerta took it for the ignore file and passed, or took a Dockerfile that Docker builds for none. A Dockerfile whose own ignore file links to a name that Docker refuses as a pattern (`r[1`) is no build, as Docker cannot build it. And such a name matches the names of its folder in bytes, as it does to Docker: `[x]*??` matches `x€`, whose `€` has three.
+- Where a folder lists a `Dockerfile` that is no file, a folder or a link that leads to none, Docker builds the `dockerfile` beside it, with `Dockerfile.dockerignore` for its own ignore file. omerta saw no such build, and passed where only `dockerfile.dockerignore` leaves the env file out.
 - On a disk that opens a name in any case, `omerta docker` judged a linked env file by the link's spelling, not by the name that its folder lists and that Docker sends.
 - On Windows, a `.dockerignore` pattern with a `:` is cleaned as Go cleans it: `.\[[:alpha:]]\..\.env` matches nothing to Docker, which copies `.env`, and omerta passed; and `[:alpha:]/.env` leaves out `a/.env`, which omerta reported.
 
@@ -34,6 +38,7 @@ Values in errors:
 
 - A usage error showed what argparse leaves of an argument once it has read an option from it: for a file named `-quarterly.json`, the rest after `-q`, which holds no whole value to hide. So did the error for a `-C` folder that does not exist.
 - A name with a quote, a backslash, a control character or a no-break space was escaped before the values were hidden in it, so that none was.
+- The error for an env file pattern of `--env-file=PATTERN` that cannot be read named the pattern, the part of its argument after the `=`, in which a value that the whole argument holds was not hidden.
 - An error hides the values of tracked env files and of those that `--env-file` names too, and a folder that cannot be listed no longer ends the reading of the values to hide.
 
 Other:
@@ -43,6 +48,7 @@ Other:
 - With stdout closed (`>&-`) or on a full disk, a run ended in a traceback. A closed stdout takes nothing and leaves the exit code as it is; a stdout that cannot be written is an error, exit code `2`.
 - An argument with half of a character, which Windows allows, ended in a traceback: it is a usage error.
 - A `.dockerignore` pattern with many stars, such as `*a*a*a*a*a*a*a*a*b`, kept `omerta docker` running without end on an env file with a long name. Patterns are now matched in a time that their length bounds. More than 1,000 copies of one item in a pattern are an error, as they are to Docker.
+- A link made in WSL among a distribution's own files, read from Windows (`\\wsl.localhost\...`), is the error that such a link is on a Windows drive: `omerta docker` took a linked `.dockerignore` there for none, where Docker's Windows client fails the build.
 - On Windows, a large blob is read in pieces: one of 256 MiB took 15 seconds, and takes 1.
 - `omerta check` with thousands of PATHs, as pre-commit passes with `--all-files`, compared each with every index entry: 2,858 PATHs against 20,000 entries took 8.7 seconds, and take 0.3.
 
