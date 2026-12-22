@@ -500,10 +500,51 @@ def test_on_windows_a_file_is_sent_by_its_pattern_there(monkeypatch: pytest.Monk
         ("r{2}*", "rr", False),
         ("r{2}*", "r{2}s", True),
         ("r[1", "r1", False),
+        # It matches bytes: a star gives way inside a character too, of which
+        # a `?` or a class then takes the bytes left one at a time.
+        ("?", "€", True),
+        ("??", "€", False),
+        ("*??", "€", True),
+        ("*??", "é", False),
+        ("[x]*??", "x€", True),
+        ("[x]*??", "xé", False),
+        ("[x]*??", "x😀", True),
+        ("*[^a][^a]", "€", True),
+        ("[é-☺]", "€", True),
+        ("*é", "éé", True),
+        # Each part where it first matches: the `?` takes the whole character,
+        # and leaves nothing for the next.
+        ("*?*?x", "€x", False),
     ],
 )
 def test_a_name_matches_the_names_of_its_folder_as_a_glob(pattern: str, name: str, matched: bool):
     assert names(pattern, name) is matched
+
+
+# Each as Go's filepath.Match gives it, for bytes that are no character in
+# UTF-8, which a name on Linux can have: None for a pattern that it refuses.
+@pytest.mark.parametrize(
+    ("pattern", "name", "matched"),
+    [
+        (b"\xc3?", "é".encode(), True),
+        (b"*\xa9", "é".encode(), True),
+        (b"\xff", b"\xff", True),
+        (b"?", b"\xff\xff", False),
+        (b"??", b"\xff\xff", True),
+        (b"[^a]", b"\xff", True),
+        ("[\ufffd]".encode(), b"\xff", True),
+        (b"[\xff]", b"x", None),
+        (b"[a-\xff]", b"a", None),
+    ],
+)
+def test_a_glob_takes_bytes_that_are_no_character_one_at_a_time(
+    pattern: bytes, name: bytes, matched: bool | None
+):
+    if matched is None:
+        with pytest.raises(RefusedError):
+            dockerignore._glob(pattern, name, escapes=True)
+    else:
+        assert dockerignore._glob(pattern, name, escapes=True) is matched
 
 
 # Patterns that Docker refuses, and those that omerta does not match.
@@ -856,7 +897,10 @@ def test_a_pattern_without_double_stars_matches_what_its_glob_matches(case: tupl
 
 @given(_glob_and_name())
 def test_a_name_matches_those_of_its_folder_as_its_glob_does(case: tuple[str, str]):
-    pattern, name = (text.replace("/", "x") for text in case)
+    # In characters of one byte: with more, Go matches the bytes, and a part
+    # where it first matches, which is not every way to match (`*?*?x` and
+    # `€x`). The cases above hold those to Go's own answers.
+    pattern, name = (text.translate(str.maketrans("/é☺", "xeo")) for text in case)
     assert names(pattern, name) == _glob_match(pattern, name)
 
 

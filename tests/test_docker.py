@@ -238,6 +238,24 @@ def test_a_linked_folder_whose_name_does_not_match_itself_is_not_listed(tmp_path
     assert _read(tmp_path, ".dockerignore") == "r[1]"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no file name with a star")
+@pytest.mark.parametrize(
+    ("link", "expected"),
+    [("x€", "[x]*??"), ("x😀", "[x]*??"), ("xé", None), ("xab", "[x]*??"), ("xa", None)],
+)
+def test_a_name_read_as_a_pattern_matches_the_bytes_of_a_link_s_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, expected: str | None
+):
+    # As Docker 29.9 builds them: the client follows the link that the ignore
+    # file's name matches as a pattern, to the whole folder, with which the
+    # file arrives. `??` takes two bytes of a character of three, once the
+    # star has given way to the first, but not a whole character of two.
+    (tmp_path / "[x]*??").write_text(".env\n", encoding="utf-8")
+    _fake_links(monkeypatch, tmp_path, {".dockerignore": "[x]*??", link: "."})
+    _platform(monkeypatch, windows=False)
+    assert _read(tmp_path, ".dockerignore") == expected
+
+
 def test_a_long_chain_of_links_leads_to_no_ignore_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

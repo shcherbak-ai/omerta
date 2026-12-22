@@ -486,7 +486,7 @@ def _check_on_builder(text: str) -> None:
     text = clean(text.strip(GO_SPACES))
     if text == "!":
         raise RefusedError
-    _glob(text.removeprefix("!"), ".", escapes=True)
+    _glob(os.fsencode(text.removeprefix("!")), b".", escapes=True)
 
 
 def _compiled(text: str, line: int) -> _Pattern | None:
@@ -510,7 +510,7 @@ def _compiled(text: str, line: int) -> _Pattern | None:
     if "\ufeff" in text:
         raise UnsupportedError
     # As patternmatcher checks it, only as far as Go gets in matching `.` to it.
-    _glob(text, ".", escapes=not WINDOWS)
+    _glob(os.fsencode(text), b".", escapes=not WINDOWS)
     return _Pattern(text, exclusion, line, _compile(text, "\\" if WINDOWS else "/"))
 
 
@@ -520,12 +520,30 @@ def names(pattern: str, name: str) -> bool:
     fsutil follows a link for each (Go's ``filepath.Match``): a malformed one matches none.
     """
     try:
-        return _glob(pattern, name, escapes=not WINDOWS)
+        return _glob(os.fsencode(pattern), os.fsencode(name), escapes=not WINDOWS)
     except RefusedError:
         return False
 
 
-def _glob(pattern: str, name: str, *, escapes: bool) -> bool:
+# What Go reads where the bytes are no character in UTF-8, one byte at a time (utf8.RuneError).
+_NO_CHARACTER = 0xFFFD
+
+
+def _rune(data: bytes) -> tuple[int, int]:
+    """The first character of bytes that are not empty, and how many of them it takes.
+
+    As Go's ``utf8.DecodeRune``: bytes that are no character in UTF-8, half
+    of one too, are taken one at a time.
+    """
+    for width in range(1, 5):
+        try:
+            return ord(data[:width].decode("utf-8")), width
+        except UnicodeDecodeError:
+            continue
+    return _NO_CHARACTER, 1
+
+
+def _glob(pattern: bytes, name: bytes, *, escapes: bool) -> bool:
     """Whether a pattern matches a name without a separator, as Go's ``filepath.Match`` does.
 
     Go takes the pattern part by part, from star to star, each where it first
@@ -534,10 +552,15 @@ def _glob(pattern: str, name: str, *, escapes: bool) -> bool:
     backslash escapes the character after it, but on Windows, where it is a
     separator (``escapes`` false).
 
+    It matches bytes: a star gives way a byte at a time, inside a character
+    too, whose other bytes a ``?`` or a class then takes one by one, so that
+    ``*??`` matches a name of one character of three bytes. Docker 29.9 builds
+    show it, by the links that its client follows.
+
     Raises:
         RefusedError: A part that is checked is malformed: a ``[`` without its
-            ``]``, a class that is empty or starts or ends with ``-``, or an
-            escaping ``\\`` at its end.
+            ``]``, a class that is empty, starts or ends with ``-`` or has
+            bytes that are no character, or an escaping ``\\`` at its end.
     """
     while pattern:
         star, chunk, pattern = _scan_chunk(pattern, escapes)
@@ -553,29 +576,29 @@ def _glob(pattern: str, name: str, *, escapes: bool) -> bool:
     return not name
 
 
-def _scan_chunk(pattern: str, escapes: bool) -> tuple[bool, str, str]:
+def _scan_chunk(pattern: bytes, escapes: bool) -> tuple[bool, bytes, bytes]:
     """The next part of a pattern: whether stars come before it, the part, and the rest."""
     star = False
-    while pattern.startswith("*"):
+    while pattern.startswith(b"*"):
         pattern = pattern[1:]
         star = True
     in_class = False
     position = 0
     while position < len(pattern):
-        char = pattern[position]
-        if char == "\\" and escapes and position + 1 < len(pattern):
+        char = pattern[position : position + 1]
+        if char == b"\\" and escapes and position + 1 < len(pattern):
             position += 1
-        elif char == "[":
+        elif char == b"[":
             in_class = True
-        elif char == "]":
+        elif char == b"]":
             in_class = False
-        elif char == "*" and not in_class:
+        elif char == b"*" and not in_class:
             return star, pattern[:position], pattern[position:]
         position += 1
-    return star, pattern, ""
+    return star, pattern, b""
 
 
-def _match_chunk(chunk: str, name: str, escapes: bool) -> str | None:
+def _match_chunk(chunk: bytes, name: bytes, escapes: bool) -> bytes | None:
     """What is left of ``name`` after the part matches its start, or ``None``.
 
     The whole part is read, whether or not it matches.
@@ -586,33 +609,34 @@ def _match_chunk(chunk: str, name: str, escapes: bool) -> str | None:
     failed = False
     while chunk:
         failed = failed or not name
-        char = chunk[0]
-        if char == "[":
-            current = "\0"
+        char = chunk[:1]
+        if char == b"[":
+            current = 0
             if not failed:
-                current, name = name[0], name[1:]
+                current, width = _rune(name)
+                name = name[width:]
             chunk = chunk[1:]
-            negated = chunk.startswith("^")
+            negated = chunk.startswith(b"^")
             if negated:
                 chunk = chunk[1:]
             match = False
             ranges = 0
-            while not (chunk.startswith("]") and ranges):
+            while not (chunk.startswith(b"]") and ranges):
                 low, chunk = _class_end(chunk, escapes)
                 high = low
-                if chunk[0] == "-":
+                if chunk.startswith(b"-"):
                     high, chunk = _class_end(chunk[1:], escapes)
                 match = match or low <= current <= high
                 ranges += 1
             chunk = chunk[1:]
             failed = failed or match == negated
-        elif char == "?":
+        elif char == b"?":
             # A separator, which `?` does not match, is never in the name.
             if not failed:
-                name = name[1:]
+                name = name[_rune(name)[1] :]
             chunk = chunk[1:]
         else:
-            if char == "\\" and escapes:
+            if char == b"\\" and escapes:
                 chunk = chunk[1:]
                 if not chunk:
                     raise RefusedError
@@ -623,21 +647,23 @@ def _match_chunk(chunk: str, name: str, escapes: bool) -> str | None:
     return None if failed else name
 
 
-def _class_end(chunk: str, escapes: bool) -> tuple[str, str]:
+def _class_end(chunk: bytes, escapes: bool) -> tuple[int, bytes]:
     """A character of a class, unescaped, and the rest of the part after it.
 
     Raises:
-        RefusedError: The class ends here, or the character is ``-`` or ``]``.
+        RefusedError: The class ends here, or the character is ``-`` or ``]``,
+            or bytes that are none.
     """
-    if not chunk or chunk[0] in "-]":
+    if not chunk or chunk[:1] in (b"-", b"]"):
         raise RefusedError
-    if chunk[0] == "\\" and escapes:
+    if chunk.startswith(b"\\") and escapes:
         chunk = chunk[1:]
         if not chunk:
             raise RefusedError
-    if len(chunk) == 1:
+    character, width = _rune(chunk)
+    if (character == _NO_CHARACTER and width == 1) or len(chunk) == width:
         raise RefusedError
-    return chunk[0], chunk[1:]
+    return character, chunk[width:]
 
 
 def _compile(text: str, separator: str) -> Callable[[str], bool]:
