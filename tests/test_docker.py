@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import Repo, link_folder
-from omerta import docker
+from omerta import docker, dockerignore
 from omerta.errors import OmertaError
 
 _KEY = "sk-test-0123456789abcdef"
@@ -115,6 +115,14 @@ def _fake_links(monkeypatch: pytest.MonkeyPatch, root: Path, links: dict[str, st
         ({".dockerignore": "docker"}, None),
         ({".dockerignore": "missing"}, None),
         ({".dockerignore": ".dockerignore"}, None),
+        # A target is cleaned as text before the links in it are followed: `sub`
+        # leads to docker/deep, but `sub/..` is api/, not docker/.
+        ({".dockerignore": "sub/../rules", "sub": "docker/deep"}, "rules"),
+        ({".dockerignore": "sub/../common.dockerignore", "sub": "docker/deep"}, None),
+        ({".dockerignore": "sub/../rules"}, "rules"),
+        # The client reads the target as a pattern, which does not match the file.
+        ({".dockerignore": "r[1]"}, None),
+        ({".dockerignore": "x[1]", "x[1]": "rules"}, None),
     ],
 )
 def test_an_ignore_file_s_links_are_followed_inside_its_folder(
@@ -124,13 +132,17 @@ def test_an_ignore_file_s_links_are_followed_inside_its_folder(
     for path in (
         "api/.dockerignore",
         "api/docker/common.dockerignore",
+        "api/docker/deep/x",
+        "api/r[1]",
+        "api/rules",
         "shared.dockerignore",
         "shared/common.dockerignore",
     ):
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(".env\n", encoding="utf-8")
     _fake_links(monkeypatch, root, links)
-    monkeypatch.setattr(docker, "WINDOWS", False)
+    for module in (docker, dockerignore):
+        monkeypatch.setattr(module, "WINDOWS", False)
     found = docker._inside(root, ".dockerignore")
     assert found == (None if expected is None else root.joinpath(*expected.split("/")))
 
@@ -438,6 +450,42 @@ def test_a_dockerfile_that_links_up_is_read_inside_its_folder(repo: Repo, omerta
     assert result.lines == ["api/.env: in the build context of api/Dockerfile"]
 
 
+def test_a_linked_dockerfile_s_target_is_cleaned_before_its_links_are_followed(
+    repo: Repo, omerta, monkeypatch: pytest.MonkeyPatch
+):
+    # As Docker 29.9 builds them: `sub/../recipe` is `recipe`, wherever `sub` leads.
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    repo.write("a/recipe", "FROM scratch\n")
+    _fake_links(monkeypatch, repo.path, {"Dockerfile": "sub/../recipe", "sub": "a/b"})
+    assert omerta("docker", cwd=repo.path).code == 0
+    repo.write("recipe", "FROM scratch\n")
+    assert omerta("docker", cwd=repo.path).lines == [".env: in the build context of Dockerfile"]
+
+
+@pytest.mark.usefixtures("symlinks")
+def test_a_dockerfile_whose_link_leads_nowhere_on_disk_is_built_inside_its_folder(
+    repo: Repo, omerta
+):
+    # As Docker 29.9 builds `api`: `../recipe` is `api/recipe`, and there is no
+    # `recipe` at the root.
+    repo.write(".omerta.toml", 'env-files = ["**/.env"]\n')
+    repo.write("api/recipe", "FROM scratch\n")
+    repo.write("api/.env", "DB_PASSWORD=api-password-0123\n")
+    link = repo.path / "api" / "Dockerfile"
+    link.symlink_to(Path("..", "recipe"))
+    found = ["api/.env: in the build context of api/Dockerfile"]
+    assert omerta("docker", cwd=repo.path).lines == found
+    # Named in the configuration, it is a file of the working tree too.
+    contexts = 'docker-contexts = { "api/Dockerfile" = "api" }\n'
+    repo.write(".omerta.toml", f'env-files = ["**/.env"]\n{contexts}')
+    assert omerta("docker", cwd=repo.path).lines == found
+    link.unlink()
+    link.symlink_to(Path("..", "missing"))
+    result = omerta("docker", cwd=repo.path)
+    assert (result.code, result.out) == (2, "")
+    assert "names api/Dockerfile, which is no file of the working tree" in result.err
+
+
 def test_the_values_of_tracked_and_nested_env_files_are_hidden_too(repo: Repo, omerta):
     # It names them, so a path that holds one of their values hides it, as
     # it hides the values of the untracked env files at the root.
@@ -731,6 +779,18 @@ def test_a_note_named_like_a_dockerfile_is_no_build(project: Repo, omerta):
     project.write(".omerta.toml", 'docker-contexts = { "Dockerfile.md" = "." }\n')
     assert omerta("docker", cwd=project.path).lines == [
         ".env: in the build context of Dockerfile.md"
+    ]
+
+
+def test_a_dockerfile_whose_name_is_no_pattern_of_itself_is_no_build(project: Repo, omerta):
+    # As Docker 29.9 builds `-f '[a].Dockerfile'`: "failed to read dockerfile".
+    # Its client sends the files that the name matches as a pattern: a.Dockerfile.
+    project.write("Dockerfile.dockerignore", ".env\n")
+    project.write("[a].Dockerfile", "FROM scratch\n")
+    assert omerta("docker", cwd=project.path).code == 0
+    project.write("a^b{2}.Dockerfile", "FROM scratch\n")
+    assert omerta("docker", cwd=project.path).lines == [
+        ".env: in the build context of a^b{2}.Dockerfile"
     ]
 
 

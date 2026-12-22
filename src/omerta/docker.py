@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import codecs
 import os
+import posixpath
 import re
 from pathlib import Path
 from typing import BinaryIO
 
 from omerta import envfiles
 from omerta.config import Settings
-from omerta.dockerignore import GO_SPACES, LONGEST_LINE, Ignore
+from omerta.dockerignore import GO_SPACES, LONGEST_LINE, Ignore, sends
 from omerta.errors import OmertaError
 from omerta.git import WINDOWS
 from omerta.output import Finding, quote
@@ -46,9 +47,10 @@ def builds(
     tree, whose ignored folders, such as ``node_modules``, may hold many
     thousands of files and other projects' Dockerfiles. What git makes of a
     Dockerfile does not count, as Docker reads no ``.gitignore``. A file named
-    like one is one where Docker could build it (:func:`_starts_a_build`); a
-    file that the configuration names is one, whatever its name, its folder
-    and its text.
+    like one is one where Docker could build it (:func:`_starts_a_build`), be
+    it a link that leads nowhere on disk but to a file where BuildKit reads it
+    (:func:`_resolved`); a file that the configuration names is one, whatever
+    its name, its folder and its text.
 
     Args:
         top: The root of the repository.
@@ -72,17 +74,20 @@ def builds(
     }
     found: dict[str, str] = {}
     for folder in sorted(folders):
-        for name in envfiles.files(top, folder):
+        for name in _names(top, top.joinpath(*folder.split("/")) if folder else top):
             path = f"{folder}/{name}" if folder else name
             if is_dockerfile(name) and _starts_a_build(_resolved(top, folder, name)):
                 found[path] = folder
     for dockerfile, folder in configured:
-        if not top.joinpath(*dockerfile.split("/")).is_file():
+        beside, _, name = dockerfile.rpartition("/")
+        on_disk = top.joinpath(*dockerfile.split("/")).is_file()
+        if not on_disk and _resolved(top, beside, name) is None:
             name = quote(os.fsencode(dockerfile))
             raise OmertaError(f"docker-contexts names {name}, which is no file of the working tree")
         # A folder that is not there yet, which a build step makes, holds no env file.
         for path in (dockerfile, folder):
-            if path != "." and top.joinpath(*path.split("/")).exists() and not _spelled(top, path):
+            there = os.path.lexists(top.joinpath(*path.split("/")))
+            if path != "." and there and not _spelled(top, path):
                 name = quote(os.fsencode(path))
                 raise OmertaError(
                     f"docker-contexts names {name}, which the working tree spells otherwise "
@@ -177,6 +182,19 @@ def _first_instruction(file: BinaryIO) -> bytes:
     return instruction
 
 
+def _names(top: Path, folder: Path) -> list[str]:
+    """The names that a folder of the working tree lists.
+
+    Raises:
+        OmertaError: The folder cannot be listed.
+    """
+    try:
+        return os.listdir(folder)
+    except OSError as error:
+        name = quote(os.fsencode(folder.relative_to(top).as_posix()))
+        raise OmertaError(f"folder {name} cannot be listed ({error.strerror})") from None
+
+
 def _spelled(top: Path, path: str) -> bool:
     """Whether each name of a path from the root is spelled as its folder lists it.
 
@@ -189,12 +207,7 @@ def _spelled(top: Path, path: str) -> bool:
     """
     folder = top
     for part in path.split("/"):
-        try:
-            names = os.listdir(folder)
-        except OSError as error:
-            name = quote(os.fsencode(folder.relative_to(top).as_posix()))
-            raise OmertaError(f"folder {name} cannot be listed ({error.strerror})") from None
-        if part not in names:
+        if part not in _names(top, folder):
             return False
         folder = folder / part
     return True
@@ -339,10 +352,13 @@ def _inside(root: Path, name: str) -> Path | None:
 
     BuildKit reads a Dockerfile or an ignore file from a copy of its folder,
     out of which no link leads: ``..`` stops at the folder, and an absolute
-    target starts from it. So a link that leads out of the folder, or through
-    more than 255 links, or to what is no file, leads to none, and for an
-    ignore file the next one counts. Each name is one that its folder lists,
-    spelled as there (:func:`_listed`). Docker's Windows client sends a target
+    target starts from it. A target is cleaned as text before any link in it
+    is followed, so that ``sub/../rules`` is ``rules`` wherever ``sub`` leads.
+    So a link that leads out of the folder, or through more than 255 links, or
+    to what is no file, leads to none, and for an ignore file the next one
+    counts. Each name is one that its folder lists, spelled as there
+    (:func:`_listed`), and each link and the file must be sent to the copy
+    (:func:`omerta.dockerignore.sends`). Docker's Windows client sends a target
     with ``/`` for ``\\`` and without ``\\\\?\\``, so that ``C:\\x`` arrives as
     ``C:/x``, whose ``C:`` is in no folder.
     """
@@ -350,25 +366,21 @@ def _inside(root: Path, name: str) -> Path | None:
     pending = [name]
     links = 0
     while pending:
-        part = pending.pop(0)
-        if part == "..":
-            parts = parts[:-1]
-            continue
-        if part in ("", "."):
-            continue
-        target = _link(root.joinpath(*parts, part)) if _listed(root, [*parts, part]) else None
+        parts.append(pending.pop(0))
+        target = _link(root.joinpath(*parts)) if _listed(root, parts) else None
         if target is None:
-            parts.append(part)
             continue
         links += 1
-        if links > _LINKS:
+        if links > _LINKS or not sends("/".join(parts)):
             return None
         if WINDOWS:
             target = target.removeprefix("\\\\?\\").replace("\\", "/")
-        if target.startswith("/"):
-            parts = []
-        pending[:0] = target.split("/")
-    if not _listed(root, parts):
+        if not target.startswith("/"):
+            target = "/".join([*parts[:-1], target])
+        cleaned = posixpath.normpath(f"/{target}")
+        pending = [part for part in cleaned.split("/") if part] + pending
+        parts = []
+    if not _listed(root, parts) or not sends("/".join(parts)):
         return None
     found = root.joinpath(*parts)
     return found if found.is_file() else None

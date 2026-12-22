@@ -15,7 +15,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from omerta import dockerignore
-from omerta.dockerignore import Ignore, _clean, _compile
+from omerta.dockerignore import Ignore, _clean, _compile, sends
 from omerta.errors import OmertaError
 
 
@@ -408,6 +408,51 @@ def test_on_windows_the_builder_refuses_what_linux_s_rules_refuse(
 def test_elsewhere_a_drive_and_a_colon_are_characters():
     assert _left_out(["ab:*"], "ab:x")
     assert _left_out(["C:\\.env"], "C:.env")
+
+
+# Which files Docker sends for the name that BuildKit reads.
+
+
+# Each as Docker 29.9 builds it with a Linux client, as a `.dockerignore` that
+# links to the name: whether the file it names is read.
+@pytest.mark.parametrize(
+    ("path", "sent"),
+    [
+        ("rules", True),
+        ("docker/rules", True),
+        ("a.b", True),
+        ("a^b", True),
+        ("r]", True),
+        ("r{2}", True),
+        ("r|x", True),
+        ("#rules", True),
+        ("r*", True),
+        ("r?", True),
+        ("d*/rules", True),
+        ("r[1]", False),
+        ("r[r]", False),
+        ("d[1]/rules", False),
+        ("r[1", False),
+        ("!rules", False),
+        (" rules", False),
+        ("rules ", False),
+        ("r\\x", False),
+        ("r\\d", False),
+        ("r\\", False),
+        ("r\\pL", False),
+    ],
+)
+def test_a_file_is_sent_where_its_name_read_as_a_pattern_matches_it(path: str, sent: bool):
+    assert sends(path) is sent
+
+
+def test_on_windows_a_file_is_sent_by_its_pattern_there(monkeypatch: pytest.MonkeyPatch):
+    # As Docker 29.9's Windows client builds them, with `-f`.
+    monkeypatch.setattr(dockerignore, "WINDOWS", True)
+    assert sends("a^b")
+    assert sends("docker/r{2}")
+    assert not sends("docker/r[1]")
+    assert not sends("!rules")
 
 
 # Patterns that Docker refuses, and those that omerta does not match.

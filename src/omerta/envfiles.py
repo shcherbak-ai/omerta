@@ -95,18 +95,6 @@ def every(top: Path, patterns: tuple[Pattern, ...], *, lenient: bool = False) ->
     return [path for path, _ in _matching(patterns, listed)]
 
 
-def files(top: Path, folder: str) -> list[str]:
-    """The names of the files of a folder, given from the root with ``/``, empty for the root.
-
-    A symbolic link to a file is a file; a folder, and what is neither, is not.
-
-    Raises:
-        OmertaError: The folder cannot be listed.
-    """
-    parts = tuple(folder.split("/")) if folder else ()
-    return [name for name, is_folder in _entries(top, parts) if not is_folder]
-
-
 def _matching(
     patterns: tuple[Pattern, ...], listed: Listed
 ) -> Iterator[tuple[str, tuple[str, ...]]]:

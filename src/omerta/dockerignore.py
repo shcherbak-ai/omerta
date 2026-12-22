@@ -410,6 +410,28 @@ def _volume(path: bytes) -> int:
     return len(path) if share < 0 else share
 
 
+def sends(path: str) -> bool:
+    """Whether Docker's client sends a file that BuildKit asks for by its path.
+
+    BuildKit asks for a Dockerfile, an ignore file and what their links lead
+    to with patterns (fsutil's ``FollowPaths``), so that a name with glob
+    characters arrives only where, read as a pattern, it matches itself:
+    ``r[1]`` matches ``r1`` alone, while ``r*`` matches ``r*`` too, and one
+    that starts with ``!`` or a space is another pattern.
+
+    Args:
+        path: The file, or the link, from the folder that BuildKit reads, with ``/``.
+    """
+    separator = "\\" if WINDOWS else "/"
+    text = _clean_here(path.strip(GO_SPACES))
+    try:
+        _check(text, escapes=not WINDOWS)
+        matches = _compile(text, separator)
+        return not text.startswith("!") and matches(path.replace("/", separator))
+    except (_RefusedError, _UnsupportedError):
+        return False
+
+
 def _compiled(text: str, line: int) -> _Pattern | None:
     """A pattern as patternmatcher's ``New`` compiles it, or ``None`` where it is blank.
 
