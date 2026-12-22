@@ -723,6 +723,38 @@ def test_a_dockerfile_whose_link_leads_nowhere_on_disk_is_built_inside_its_folde
     assert "names api/Dockerfile, which is no file of the working tree" in result.err
 
 
+def test_a_dockerfile_that_cannot_be_read_is_built_from_the_dockerfile_beside_it(
+    repo: Repo, omerta, tmp_path: Path
+):
+    # As Docker 29.9 builds them with `docker build .`: where the folder lists
+    # a `Dockerfile` that is no file, BuildKit reads the `dockerfile` beside
+    # it, under the name `Dockerfile`, whose own ignore file is
+    # `Dockerfile.dockerignore`.
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    (repo.path / "Dockerfile").mkdir()
+    # Alone, it is no build: Docker fails.
+    assert omerta("docker", cwd=repo.path).code == 0
+    contexts = 'docker-contexts = { "Dockerfile" = "." }\n'
+    repo.write(".omerta.toml", contexts)
+    result = omerta("docker", cwd=repo.path)
+    assert (result.code, result.out) == (2, "")
+    assert "names Dockerfile, which is no file of the working tree" in result.err
+    (tmp_path / "probe").mkdir()
+    if (tmp_path / "PROBE").exists():
+        pytest.skip("this file system has one name for Dockerfile and dockerfile")
+    repo.write("dockerfile", "FROM scratch\n")
+    repo.write("dockerfile.dockerignore", ".env\n")
+    for configuration in ("", contexts):
+        repo.write(".omerta.toml", configuration)
+        found = omerta("docker", cwd=repo.path)
+        assert found.lines == [".env: in the build context of Dockerfile"]
+    repo.write("Dockerfile.dockerignore", ".env\n")
+    assert omerta("docker", cwd=repo.path).code == 0
+    # Built by its own name, the `dockerfile` has its own ignore file.
+    (repo.path / "dockerfile.dockerignore").unlink()
+    assert omerta("docker", cwd=repo.path).lines == [".env: in the build context of dockerfile"]
+
+
 def test_the_values_of_tracked_and_nested_env_files_are_hidden_too(repo: Repo, omerta):
     # It names them, so a path that holds one of their values hides it, as
     # it hides the values of the untracked env files at the root.

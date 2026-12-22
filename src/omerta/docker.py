@@ -49,7 +49,7 @@ def builds(
     Dockerfile does not count, as Docker reads no ``.gitignore``. A file named
     like one is one where Docker could build it (:func:`_starts_a_build`), be
     it a link that leads nowhere on disk but to a file where BuildKit reads it
-    (:func:`_read`); a file that the configuration names is one, whatever
+    (:func:`_text`); a file that the configuration names is one, whatever
     its name, its folder and its text.
 
     Args:
@@ -76,12 +76,12 @@ def builds(
     for folder in sorted(folders):
         for name in _names(top, top.joinpath(*folder.split("/")) if folder else top):
             path = f"{folder}/{name}" if folder else name
-            if is_dockerfile(name) and _starts_a_build(_read(top, folder, asked(name), name)):
+            if is_dockerfile(name) and _starts_a_build(_text(top, folder, name)):
                 found[path] = folder
     for dockerfile, folder in configured:
         beside, _, name = dockerfile.rpartition("/")
         on_disk = top.joinpath(*dockerfile.split("/")).is_file()
-        if not on_disk and _read(top, beside, asked(name), name) is None:
+        if not on_disk and _text(top, beside, name) is None:
             name = quote(os.fsencode(dockerfile))
             raise OmertaError(f"docker-contexts names {name}, which is no file of the working tree")
         # A folder that is not there yet, which a build step makes, holds no env file.
@@ -95,6 +95,22 @@ def builds(
                 )
         found[dockerfile] = "" if folder == "." else folder
     return sorted(found.items())
+
+
+def _text(top: Path, folder: str, name: str) -> Path | None:
+    """The file that BuildKit reads a Dockerfile's text from, or ``None`` where it reads none.
+
+    For a ``Dockerfile`` that it cannot read, a link that leads nowhere or a
+    folder, it reads the ``dockerfile`` beside it, which it asks for with it
+    (:func:`omerta.dockercopy.asked`). The build keeps the name ``Dockerfile``,
+    and with it its own ignore file's, ``Dockerfile.dockerignore``: built by
+    its own name (``-f dockerfile``), the ``dockerfile`` is another build, with
+    another ignore file.
+    """
+    found = _read(top, folder, asked(name), name)
+    if found is None and name == "Dockerfile":
+        found = _read(top, folder, asked(name), "dockerfile")
+    return found
 
 
 # What BuildKit's parser splits an instruction's word off at: ASCII spaces only.
