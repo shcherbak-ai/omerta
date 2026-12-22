@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 from conftest import Repo, link_folder
+from omerta.check import select
+from omerta.git import Entry, Git
 from omerta.search import LITERAL_LIMIT
 
 _KEY = "sk-test-0123456789abcdef"
@@ -100,6 +102,45 @@ def test_paths_are_relative_to_the_folder_and_select_index_entries(project: Repo
     assert omerta("-C", "src", "check", "a.py", cwd=project.path).lines == [
         "src/a.py:1: API_KEY (from .env)"
     ]
+
+
+def test_a_folder_selects_what_is_under_it_not_what_starts_with_its_name(repo: Repo):
+    names = [b"lib", b"lib.py", b"lib2/a.py", b"libs/lib/a.py", b"src/lib/a/b.py", b"src/lib.py"]
+    index = [Entry("100644", "1" * 40, 0, name) for name in names]
+    git = Git("git", str(repo.path / "src"), {})
+    git.top = str(repo.path)
+
+    def selected(*paths: str) -> list[bytes]:
+        return [entry.path for entry in select(git, index, list(paths), False)]
+
+    assert selected("lib") == [b"src/lib/a/b.py"]
+    assert selected("lib/a/", "../lib") == [b"lib", b"src/lib/a/b.py"]
+    assert selected("lib.py", "missing", "../lib2") == [b"lib2/a.py", b"src/lib.py"]
+    assert selected("lib/a/b.py/c") == []
+    assert selected("..", "lib.py") == names
+
+
+def test_an_entry_is_looked_up_among_the_paths_not_compared_with_each(repo: Repo):
+    compared = []
+
+    class Compared(bytes):
+        """An index path that notes what it is compared with."""
+
+        __hash__ = bytes.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            compared.append(other)
+            return super().__eq__(other)
+
+        def startswith(self, *args) -> bool:
+            compared.append(args)
+            return super().startswith(*args)
+
+    index = [Entry("100644", "1" * 40, 0, Compared(b"src/%d.py" % number)) for number in range(100)]
+    git = Git("git", str(repo.path), {})
+    paths = [f"src/{number}.py" for number in range(50, 150)]
+    assert select(git, index, paths, False) == index[50:]
+    assert len(compared) <= 200
 
 
 def test_a_path_outside_the_repository_is_an_error(project: Repo, omerta):

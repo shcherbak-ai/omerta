@@ -30,17 +30,21 @@ def select(git: Git, index: list[Entry], paths: list[str], everything: bool) -> 
     if everything:
         return index
     if paths:
-        selected = [_from_root(git, path) for path in paths]
-        return [
-            entry
-            for entry in index
-            if any(
-                not chosen or entry.path == chosen or entry.path.startswith(chosen + b"/")
-                for chosen in selected
-            )
-        ]
+        chosen = {_from_root(git, path) for path in paths}
+        return [entry for entry in index if _chosen(entry.path, chosen)]
     staged = git.staged_paths()
     return [entry for entry in index if entry.path in staged]
+
+
+def _chosen(path: bytes, chosen: set[bytes]) -> bool:
+    """Whether an index path, or a folder that it is under, is chosen; the root is empty.
+
+    Its folders are looked up, not compared with each path that is chosen:
+    pre-commit gives thousands of paths, of an index of tens of thousands.
+    """
+    while path and path not in chosen:
+        path = path.rpartition(b"/")[0]
+    return path in chosen
 
 
 def _from_root(git: Git, path: str) -> bytes:
