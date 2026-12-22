@@ -300,6 +300,44 @@ def test_an_env_file_in_utf16_without_a_byte_order_mark_is_read_as_it_is(omerta,
     result.assert_silent_about(_KEY, "\0".join(_KEY))
 
 
+@pytest.mark.parametrize("turned", [False, True])
+def test_a_value_that_another_of_its_key_encodes_to_enters_where_it_is_written(
+    omerta, repo: Repo, turned: bool
+):
+    # The second is the URL form of the first: a form of both.
+    values = ["p@ssw0rd/xyz", "p%40ssw0rd%2Fxyz"]
+    order = values[::-1] if turned else values
+    repo.write(".env", "".join(f"DB_PASSWORD={value}\n" for value in order))
+    commits = []
+    for value in values:
+        repo.write("a.py", f"{value}\n")
+        repo.add("a.py")
+        commits.append(repo.commit())
+    result = omerta("history", cwd=repo.path)
+    assert (result.code, result.lines) == (
+        1,
+        [f"{commit} a.py: DB_PASSWORD (from .env)" for commit in reversed(commits)],
+    )
+
+
+@pytest.mark.parametrize("turned", [False, True])
+def test_a_value_that_a_version_held_as_another_of_its_key_does_not_enter_again(
+    omerta, repo: Repo, turned: bool
+):
+    # The first is a form of the second, a URL without its trailing slash: the
+    # version that the second commit replaces held both.
+    values = ["https://host.example.com", "https://host.example.com/"]
+    order = values[::-1] if turned else values
+    repo.write(".env", "".join(f"URL={value}\n" for value in order))
+    commits = []
+    for value in values:
+        repo.write("a.py", f"{value}\n")
+        repo.add("a.py")
+        commits.append(repo.commit())
+    result = omerta("history", cwd=repo.path)
+    assert (result.code, result.lines) == (1, [f"{commits[0]} a.py: URL (from .env)"])
+
+
 def test_the_entry_point_exits_with_the_code_of_main(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sys, "argv", ["omerta", "--version"])
     assert cli.main() == 0

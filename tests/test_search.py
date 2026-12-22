@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
+import hyperscan
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -57,14 +59,28 @@ def test_the_values_of_a_key_given_twice_are_both_searched_for(tmp_path: Path):
     assert target.forms == ((_KEY.encode(), "plain"), (_OTHER.encode(), "plain"))
 
 
-def test_a_form_that_two_values_share_is_searched_for_once(tmp_path: Path):
+def test_a_form_that_two_values_share_counts_for_each_and_is_one_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     env = _env(tmp_path, ".env", "URL=https://res.example.com/\nURL=https://res.example.com\n")
     settings = config.Settings(patterns=(), min_chars=8, ignore=frozenset(), encoded=False)
     (target,) = targets([env], settings)
-    assert target.forms == (
-        (b"https://res.example.com/", "plain"),
-        (b"https://res.example.com", "plain"),
-    )
+    slash, bare = b"https://res.example.com/", b"https://res.example.com"
+    assert target.members == ((0, 0, slash, "plain"), (1, 0, bare, "plain"), (2, 1, bare, "plain"))
+    assert target.forms == ((slash, "plain"), (bare, "plain"))
+    compiled = []
+
+    class Database(hyperscan.Database):
+        def compile(self, expressions: list[bytes], **options: Any) -> None:
+            compiled.extend(expressions)
+            super().compile(expressions=expressions, **options)
+
+    monkeypatch.setattr(hyperscan, "Database", Database)
+    matcher = Matcher([target])
+    assert compiled == [slash, bare]
+    assert matcher.occurrences(b"see " + bare) == {0: {0: (4, 1, "plain"), 1: (4, 2, "plain")}}
+    # The kind that is reported is that of the first of them.
+    assert matcher.search(b"see " + bare) == {0: Hit(4, "plain")}
 
 
 def _target(*forms: tuple[bytes, str], variable: str = "KEY", value: int = 0) -> Target:
@@ -213,11 +229,11 @@ def _example(draw: st.DrawFn) -> tuple[list[Target], bytes]:
     cuts = st.one_of(st.just(text), st.sampled_from(sorted(parts)))
     searched = []
     for variable in draw(st.lists(st.sampled_from(["A", "B", "AB"]), min_size=1, max_size=3)):
-        members: dict[bytes, tuple[int, int, bytes, str]] = {}
+        members: list[tuple[int, int, bytes, str]] = []
         for value in range(draw(st.integers(1, 2))):
-            for form in draw(st.lists(cuts, min_size=1, max_size=3)):
-                members.setdefault(form, (len(members), value, form, draw(_KINDS)))
-        searched.append(Target(variable, ".env", 0, tuple(members.values())))
+            for form in draw(st.lists(cuts, min_size=1, max_size=3, unique=True)):
+                members.append((len(members), value, form, draw(_KINDS)))
+        searched.append(Target(variable, ".env", 0, tuple(members)))
     content = b"".join(draw(st.lists(st.one_of(cuts, _NOISE), max_size=8)))
     return searched, content
 

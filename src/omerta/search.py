@@ -39,12 +39,16 @@ class Target:
     """The env file's place in the order of the patterns, then of the paths."""
 
     members: tuple[Member, ...] = field(repr=False)
-    """The forms as UTF-8 bytes, in their order. Never printed."""
+    """The forms of each value as UTF-8 bytes, in their order: a form that
+    several values share is there for each of them. Never printed."""
 
     @property
     def forms(self) -> tuple[tuple[bytes, str], ...]:
-        """Each form with its kind, in their order."""
-        return tuple((form, kind) for _, _, form, kind in self.members)
+        """Each form once, with the kind it first has, in their order."""
+        kinds: dict[bytes, str] = {}
+        for _, _, form, kind in self.members:
+            kinds.setdefault(form, kind)
+        return tuple(kinds.items())
 
 
 @dataclass(frozen=True)
@@ -76,19 +80,18 @@ def targets(env_files: list[EnvFile], settings: Settings) -> list[Target]:
                 values.setdefault((order, variable), []).append(value)
     found = []
     for (order, variable), each in values.items():
-        members: dict[bytes, Member] = {}
+        members: list[Member] = []
         for number, value in enumerate(each):
             for text, kind in forms(
                 value, encoded=settings.encoded, min_chars=settings.min_chars
             ).items():
-                form = text.encode("utf-8")
-                members.setdefault(form, (len(members), number, form, kind))
+                members.append((len(members), number, text.encode("utf-8"), kind))
         found.append(
             Target(
                 variable=variable,
                 env_file=env_files[order].path,
                 env_order=order,
-                members=tuple(members.values()),
+                members=tuple(members),
             )
         )
     return found
