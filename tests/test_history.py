@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from conftest import GIT_VERSION, Repo
 from omerta import history
 from omerta.errors import OmertaError
+from omerta.git import GITLINK
 from omerta.history import Change, parse_log, parse_objects
 
 _KEY = "sk-test-0123456789abcdef"
@@ -153,6 +154,17 @@ def test_gitlinks_in_the_history_have_no_content_and_are_no_env_files(project: R
     assert omerta("history", cwd=project.path).code == 0
 
 
+def test_a_file_that_replaces_a_submodule_is_a_file_added(project: Repo, omerta):
+    project.index_info(("160000", "1" * 40, 0, b".env.d"), ("160000", "2" * 40, 0, b"lib"))
+    project.commit("submodules")
+    project.index_info(
+        ("100644", project.blob("X=1\n"), 0, b".env.d"), ("100644", project.blob(_KEY), 0, b"lib")
+    )
+    replaced = project.commit("files")
+    found = [f"{replaced} .env.d: tracked env file", f"{replaced} lib: API_KEY (from .env)"]
+    assert omerta("history", cwd=project.path).lines == found
+
+
 def test_each_value_of_a_key_given_twice_is_reported_where_it_enters(project: Repo, omerta):
     (project.path / ".env").write_text(f"API_KEY={_KEY}\nAPI_KEY=sk-second-9876543210\n")
     first = _commit_file(project, "app.py", f"a = '{_KEY}'\n")
@@ -230,13 +242,15 @@ def test_the_log_is_read_with_merges_in_the_combined_format():
     one, two, new, null = "1" * 40, "2" * 40, "3" * 40, "0" * 40
     output = (
         f"{merge}\0\0::100644 100644 100644 {one} {two} {new} MM\0conf.py\0"
+        f"::160000 000000 100644 {one} {null} {new} MA\0lib\0"
         f"{commit}\0\n:000000 100644 {null} {one} A\0new\nline.py\0"
         f":100644 000000 {one} {null} D\0gone.py\0"
     ).encode()
     assert parse_log(output) == [
-        Change(0, merge, b"conf.py", "100644", new, (one, two)),
-        Change(1, commit, b"new\nline.py", "100644", one, (null,)),
-        Change(1, commit, b"gone.py", "000000", null, (one,)),
+        Change(0, merge, b"conf.py", "100644", new, False, (one, two)),
+        Change(0, merge, b"lib", "100644", new, False, ()),
+        Change(1, commit, b"new\nline.py", "100644", one, True, ()),
+        Change(1, commit, b"gone.py", "000000", null, False, (one,)),
     ]
     assert parse_log(b"") == []
 
@@ -273,7 +287,8 @@ def test_objects_are_read_with_their_paths_in_both_formats():
 # A model of `history`, written from its rules rather than from its code, and
 # random histories to hold it against: merges of two and three parents, new
 # roots, a version taken from a parent or written anew, a mode or a type that
-# changes alone, a tracked env file, and a path that holds a value. KEY's
+# changes alone, a submodule in a file's place or the other way round, a
+# tracked env file, and a path that holds a value. KEY's
 # second value holds its first, so a version can hold the first alone or both.
 _ALPHA = "sk-alpha-0123456789"
 _MODEL_VALUES = {"KEY": (_ALPHA, f"{_ALPHA}-rotated"), "ORG": ("org-beta-9876543210",)}
@@ -288,6 +303,9 @@ _CONTENTS = (
 )
 _MODES = ("100644", "100755", "120000")
 _MODEL_PATHS = (".env.prod", "a.txt", "b.txt", "d/c.txt", "d/e/f.txt", f"keys/{_ALPHA}.txt")
+
+# A submodule: the ID of its commit in place of a content.
+_LINKS = ((GITLINK, b"1" * 40), (GITLINK, b"2" * 40))
 
 Version = tuple[str, bytes] | None
 """A path's mode and content in a commit, or ``None`` where the commit has none."""
@@ -316,7 +334,8 @@ def _histories(draw: st.DrawFn) -> list[Commit]:
             # differs from every parent and holds what one of them holds.
             contents = [version[1] for version in versions if version is not None]
             retyped = st.tuples(st.sampled_from(_MODES), st.sampled_from(contents or _CONTENTS))
-            if version := draw(st.one_of(kept, kept, written, retyped, st.none())):
+            link = st.sampled_from(_LINKS)
+            if version := draw(st.one_of(kept, kept, written, retyped, link, st.none())):
                 tree[path] = version
         commits.append((parents, tree))
     return commits
@@ -338,8 +357,16 @@ def _fast_import(commits: list[Commit]) -> bytes:
         stream += "".join(f"merge :{parent + 1}\n" for parent in parents[1:]).encode()
         stream += b"deleteall\n"
         for path, (mode, content) in tree.items():
-            stream += f"M {mode} inline {path}\n".encode() + data(content)
+            if mode == GITLINK:
+                stream += f"M {mode} {content.decode()} {path}\n".encode()
+            else:
+                stream += f"M {mode} inline {path}\n".encode() + data(content)
     return stream
+
+
+def _is_file(version: Version) -> bool:
+    """Whether a version is a file: neither a submodule nor none."""
+    return version is not None and version[0] != GITLINK
 
 
 def _held(version: Version) -> set[tuple[str, str]]:
@@ -365,12 +392,12 @@ def _model(commits: list[Commit], ids: list[str]) -> list[dict]:
                 continue
             place = {"path": path.replace(_ALPHA, "<KEY>"), "commit": ids[number]}
             source = {"env_file": ".env", "form": "plain"}
-            if all(other is None for other in replaced):
-                if path == ".env.prod":
-                    found.append(((path, 0, "", -number), {**place, "tracked_env_file": True}))
-                if _ALPHA in path:
-                    record = {**place, "in_path": True, "variable": "KEY", **source}
-                    found.append(((path, 1, "KEY", -number), record))
+            # A submodule is no file: one is added where it was, and none where it comes.
+            if path == ".env.prod" and _is_file(version) and not any(map(_is_file, replaced)):
+                found.append(((path, 0, "", -number), {**place, "tracked_env_file": True}))
+            if _ALPHA in path and all(other is None for other in replaced):
+                record = {**place, "in_path": True, "variable": "KEY", **source}
+                found.append(((path, 1, "KEY", -number), record))
             before = set().union(*map(_held, replaced))
             for variable in sorted({variable for variable, _ in _held(version) - before}):
                 record = {**place, "variable": variable, **source}
@@ -388,6 +415,8 @@ def _note_cases(commits: list[Commit]) -> None:
                 continue
             if any(other is not None and other[1] == version[1] for other in replaced):
                 event("a mode or a type changes alone")
+            if _is_file(version) and (GITLINK in [other[0] for other in replaced if other]):
+                event("a file replaces a submodule")
             if len(parents) > 1:
                 if _held(version) - set().union(*map(_held, replaced)):
                     event("a value enters at a merge")

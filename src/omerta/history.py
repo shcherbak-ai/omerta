@@ -25,8 +25,11 @@ class Change:
     path: bytes
     mode: str
     oid: str
+    added: bool
+    """Whether no parent has the path."""
+
     replaced: tuple[str, ...]
-    """The version the path had in each parent: the null ID where it had none."""
+    """The file that each parent has at the path, by its ID: a gitlink (a submodule) is none."""
 
 
 def parse_log(output: bytes) -> list[Change]:
@@ -57,15 +60,17 @@ def parse_log(output: bytes) -> list[Change]:
             raise OmertaError("the output of git log cannot be read")
         path = tokens[position]
         position += 1
-        oids = fields[parents + 1 : 2 * parents + 2]
+        modes, oids = fields[:parents], fields[parents + 1 : 2 * parents + 1]
+        before = [each for each in zip(modes, oids, strict=True) if not is_null(each[1])]
         changes.append(
             Change(
                 order=len(commits) - 1,
                 commit=commits[-1],
                 path=path,
                 mode=fields[parents],
-                oid=oids[-1],
-                replaced=tuple(oids[:-1]),
+                oid=fields[2 * parents + 1],
+                added=not before,
+                replaced=tuple(oid for mode, oid in before if mode != GITLINK),
             )
         )
     return changes
@@ -146,14 +151,14 @@ def run(git: Git, targets: list[Target], patterns: tuple[Pattern, ...], findings
         written.add(change.oid)
         if is_null(change.oid):
             continue
-        added = all(is_null(oid) for oid in change.replaced)
-        if added:
+        if change.added:
             _search_path(
                 matcher, targets, findings, change.path, commit=change.commit, order=change.order
             )
         if change.mode == GITLINK:
             continue
-        if added and is_env_file(change.path, patterns):
+        # A file that replaces a submodule is a file added at a path that was there.
+        if not change.replaced and is_env_file(change.path, patterns):
             findings.append(Finding(path=change.path, commit=change.commit, order=change.order))
         for index, values in hits.get(change.oid, {}).items():
             before = [hits.get(oid, {}).get(index, {}) for oid in change.replaced]
