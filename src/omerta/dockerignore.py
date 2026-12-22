@@ -60,8 +60,6 @@ _MOST_REPEATS = 1000
 # or `/*`; and the backslash too, but on Windows, where it separates folders.
 _GLOB = "*[]?^"
 
-_DRIVE = re.compile(r"[A-Za-z]:")
-
 Ranges = tuple[tuple[int, int], ...]
 """Characters as ranges of code points, each from the first to the last."""
 
@@ -310,32 +308,106 @@ def _clean(path: str) -> str:
 
 
 def _clean_here(path: str) -> str:
-    """A path as Go's ``filepath.Clean`` makes it on this platform.
-
-    On Windows, ``/`` and ``\\`` both separate folders, and the result has
-    ``\\``; a drive (``C:``) or a network share (``\\\\server``) stays at the
-    start. A first part with a ``:`` in it gets ``.\\`` in front, so that it
-    is not taken for a drive, but only where cleaning changed the path (a
-    ``/`` made ``\\``, a ``..`` resolved), not where it left it as it was or
-    only cut it short: Go builds the result only once a byte differs. So
-    ``!.env.[[:digit:]]`` stays an exception, and ``![[:digit:]]/.env`` turns
-    into ``.\\![[:digit:]]\\.env``, which is none, as Docker's Windows client
-    shows. Such a pattern matches no path of a build context, which never has
-    a ``:`` and never starts with a separator on Windows.
-    """
+    """A path as Go's ``filepath.Clean`` makes it on this platform."""
     if not WINDOWS:
         return _clean(path)
-    given = path
-    path = path.replace("\\", "/")
-    if path.startswith("//"):
-        return path.replace("/", "\\")
-    if _DRIVE.match(path):
-        cleaned = path[:2] + (_clean(path[2:]) if len(path) > 2 else ".")
-        return cleaned.replace("/", "\\")
-    cleaned = _clean(path).replace("/", "\\")
-    if ":" in cleaned.split("\\")[0] and not given.startswith(cleaned):
-        cleaned = f".\\{cleaned}"
-    return cleaned
+    # Go counts bytes, not characters. A lone surrogate is in a file's name only.
+    cleaned = _clean_on_windows(path.encode("utf-8", "surrogatepass"))
+    return cleaned.decode("utf-8", "surrogatepass")
+
+
+def _clean_on_windows(path: bytes) -> bytes:
+    """A path as Go's ``filepath.Clean`` makes it on Windows, step by step.
+
+    ``/`` and ``\\`` both separate folders, and the result has ``\\``; a drive
+    or a network share (:func:`_volume`) stays at the start. A first part with
+    a ``:`` in it gets ``.\\`` in front, so that it is not taken for a drive,
+    but only where Go wrote the result in a buffer of its own, from the first
+    byte that differs from the path's on (a ``/`` made ``\\``, a ``..``
+    resolved), not where cleaning left the path as it was or only cut it
+    short. So ``!.env.[[:digit:]]`` stays an exception, and
+    ``![[:digit:]]/.env`` turns into ``.\\![[:digit:]]\\.env``, which is none.
+    And Go looks for the ``:`` in the whole buffer, past the end of the result
+    too, where the bytes of a part that a ``..`` took away are left over:
+    ``.\\[[:alpha:]]\\..\\.env`` turns into ``.\\.env``, not ``.env``. Docker's
+    Windows client shows each. A pattern with ``.\\`` in front matches no path
+    of a build context, unless a ``|`` in it starts another alternative.
+    """
+    end = _volume(path)
+    volume, rest = path[:end], path[end:]
+    if not rest:
+        share = end > 1 and path[0] in _SEPARATORS and path[1] in _SEPARATORS
+        return path.replace(b"/", b"\\") if share else path + b"."
+    buffer: bytearray | None = None
+    size = 0
+
+    def write(text: bytes) -> None:
+        """Add to the result: in the path itself for as long as it says the same."""
+        nonlocal buffer, size
+        if buffer is None and rest[size : size + len(text)] != text:
+            buffer = bytearray(len(rest))
+            buffer[:size] = rest[:size]
+        if buffer is not None:
+            buffer[size : size + len(text)] = text
+        size += len(text)
+
+    rooted = rest[0] in _SEPARATORS
+    if rooted:
+        write(b"\\")
+    starts: list[int] = []
+    for part in rest.replace(b"/", b"\\").split(b"\\"):
+        if part in (b"", b"."):
+            continue
+        if part != b"..":
+            starts.append(size)
+        elif starts:
+            size = starts.pop()
+            continue
+        elif rooted:
+            continue
+        write(part if size == rooted else b"\\" + part)
+    if not size:
+        write(b".")
+    if buffer is None:
+        cleaned = rest[:size]
+    else:
+        cleaned = bytes(buffer[:size])
+        first = re.search(rb"[\\:]", buffer)
+        if not volume and first is not None and first[0] == b":":
+            cleaned = b".\\" + cleaned
+        elif not volume and buffer.startswith(b"\\??"):
+            # Not taken for a device's path (`\??\C:\x`) either.
+            cleaned = b"\\." + cleaned
+    return volume.replace(b"/", b"\\") + cleaned
+
+
+# What separates folders on Windows.
+_SEPARATORS = b"/\\"
+
+
+def _volume(path: bytes) -> int:
+    """How long the drive or the network share at a path's start is, as Go's ``VolumeName`` has it.
+
+    Any byte before a ``:`` makes a drive, not a letter only: the pattern
+    ``[:alpha:]/.env`` is ``alpha:]\\.env`` on the drive ``[:``, as Docker's
+    Windows client shows.
+    """
+    if path[1:2] == b":":
+        return 2
+    path = path.replace(b"/", b"\\").upper()
+    if re.match(rb"\\\\\.\\UNC(?:\\|\Z)", path):
+        start = 8
+    elif re.match(rb"\\(?:\\[.?]|\?\?)(?:\\|\Z)", path):
+        end = path.find(b"\\", 4)
+        return len(path) if end < 0 else end
+    elif path.startswith(b"\\\\"):
+        start = 2
+    else:
+        return 0
+    # The server and its share.
+    server = path.find(b"\\", start)
+    share = path.find(b"\\", server + 1) if server >= 0 else -1
+    return len(path) if share < 0 else share
 
 
 def _compiled(text: str, line: int) -> _Pattern | None:

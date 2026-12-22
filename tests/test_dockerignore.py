@@ -243,6 +243,7 @@ def test_a_pattern_is_cleaned_as_a_path_and_a_leading_slash_dropped():
     assert _left_out(["/.env"], ".env")
     assert _left_out(["//dir//./.env/"], "dir/.env")
     assert _left_out(["dir/../.env"], ".env")
+    assert _left_out(["/../.env"], ".env")
     assert _left_out(["*", "!/.env"], "x")
     assert not _left_out(["*", "!/.env"], ".env")
     assert not _left_out(["../.env"], ".env")
@@ -322,6 +323,63 @@ def test_on_windows_a_colon_puts_dot_before_a_pattern_only_where_cleaning_change
     # Its Linux client keeps that one.
     monkeypatch.setattr(dockerignore, "WINDOWS", False)
     assert not _left_out(["*", "![[:digit:]]/.env"], "1/.env")
+
+
+def test_on_windows_any_character_before_a_colon_makes_a_drive(monkeypatch: pytest.MonkeyPatch):
+    # As Docker 29.9's Windows client builds them: `[:alpha:]/.env`, a slip for
+    # `[[:alpha:]]/.env`, is `alpha:]\.env` on the drive `[:`, so that no `.\`
+    # comes in front, and it leaves out `a/.env`. A letter of two bytes makes none.
+    monkeypatch.setattr(dockerignore, "WINDOWS", True)
+    assert _left_out(["[:alpha:]/.env"], "a/.env")
+    assert not _left_out(["[:alpha:]/.env"], "1/.env")
+    assert not _left_out(["[[:alpha:]]/.env"], "a/.env")
+    assert dockerignore._clean_here("é:/x") == ".\\é:\\x"
+
+
+def test_on_windows_a_colon_left_over_from_a_part_taken_away_counts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Go looks for the colon past the end of what it cleaned too, where bytes of
+    # the part that `..` took away are left, as Docker 29.9's Windows client
+    # shows: the first pattern is `.\.env`, which matches nothing, the others `.env`.
+    monkeypatch.setattr(dockerignore, "WINDOWS", True)
+    assert not _left_out([".\\[[:alpha:]]\\..\\.env"], ".env")
+    assert _left_out(["aaaa:\\..\\.env"], ".env")
+    assert _left_out(["a\\..\\.env"], ".env")
+
+
+# As Go 1.26's filepath.Clean makes them on Windows.
+@pytest.mark.parametrize(
+    ("path", "cleaned"),
+    [
+        ("a", "a"),
+        ("a/b", "a\\b"),
+        ("a\\.\\\\b\\", "a\\b"),
+        ("a\\..", "."),
+        ("..\\a\\..\\..\\b", "..\\..\\b"),
+        ("\\..\\a\\..\\b", "\\b"),
+        ("\\", "\\"),
+        ("C:", "C:."),
+        ("C:/a/../b", "C:\\b"),
+        ("C:a/../b", "C:b"),
+        ("/:/a", "\\:\\a"),
+        # Not made a device's path.
+        ("\\a\\..\\??\\C:\\x", "\\.\\??\\C:\\x"),
+        ("\\??\\C:\\x\\..", "\\??\\C:\\"),
+        # The names of network shares and devices stay.
+        ("//server/share", "\\\\server\\share"),
+        ("\\\\server", "\\\\server"),
+        ("\\\\server\\share\\..\\x", "\\\\server\\share\\x"),
+        ("\\\\.\\unc\\server\\share\\..\\x", "\\\\.\\unc\\server\\share\\x"),
+        ("\\\\.\\device\\..\\x", "\\\\.\\device\\x"),
+        ("\\\\?", "\\\\?"),
+    ],
+)
+def test_on_windows_a_path_is_cleaned_as_go_cleans_it(
+    monkeypatch: pytest.MonkeyPatch, path: str, cleaned: str
+):
+    monkeypatch.setattr(dockerignore, "WINDOWS", True)
+    assert dockerignore._clean_here(path) == cleaned
 
 
 def test_on_windows_a_part_the_builder_cleaned_away_stays_away(monkeypatch: pytest.MonkeyPatch):
