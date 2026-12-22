@@ -151,6 +151,54 @@ def test_open_reads_the_version_and_finds_the_root_from_a_subfolder(repo: Repo):
     assert os.path.samefile(git.top, repo.path)
 
 
+def _worktree(repo: Repo) -> Path:
+    """A linked worktree of the repository, with a subfolder."""
+    repo.commit("start")
+    linked = repo.path.parent / "linked"
+    repo.git("worktree", "add", "-q", str(linked), "-b", "linked")
+    (linked / "frontend").mkdir()
+    return linked
+
+
+def test_git_dir_is_dropped_where_git_finds_the_same_repository_without_it(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+):
+    # As a hook of `git commit` has it in a linked worktree: git would take the
+    # folder it runs in for the root.
+    linked = _worktree(repo)
+    git_dir = repo.git("rev-parse", "--absolute-git-dir", cwd=linked).strip()
+    monkeypatch.setenv("GIT_DIR", git_dir)
+    for folder in (linked, linked / "frontend"):
+        git = _git(repo, folder)
+        git.open()
+        assert os.path.samefile(git.top, linked)
+        assert "GIT_DIR" not in git.env
+    # With GIT_WORK_TREE, git has the root from it.
+    monkeypatch.setenv("GIT_WORK_TREE", str(linked))
+    git = _git(repo, linked / "frontend")
+    git.open()
+    assert os.path.samefile(git.top, linked)
+    assert git.env["GIT_DIR"] == git_dir
+
+
+def test_a_git_dir_of_another_repository_is_kept(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo.write("app.py", "x = 1\n")
+    repo.add("app.py")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    nowhere = tmp_path / "nowhere"
+    nowhere.mkdir()
+    other = Repo(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(repo.path / ".git"))
+    # In another repository, and in none.
+    for folder in (other.path, nowhere):
+        git = _git(repo, folder)
+        git.open()
+        assert git.top == str(folder)
+        assert [entry.path for entry in git.index()] == [b"app.py"]
+
+
 @pytest.mark.parametrize(
     ("output", "problem"),
     [

@@ -5,7 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
+import sys
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
@@ -309,8 +312,6 @@ def test_the_index_of_git_index_file_is_searched(
     project.write("app.py", f"{_KEY}\n")
     alternate = project.path / ".git" / "alternate-index"
     env = {**os.environ, "GIT_INDEX_FILE": str(alternate)}
-    import subprocess
-
     subprocess.run(["git", "add", "app.py"], cwd=project.path, env=env, check=True)
     (project.path / "sub").mkdir()
     assert omerta("check", cwd=project.path).code == 0
@@ -323,6 +324,63 @@ def test_the_index_of_git_index_file_is_searched(
     result = omerta("check", cwd=project.path / "sub")
     assert result.code == 2
     assert "GIT_INDEX_FILE names .git/missing-index" in result.err
+
+
+# What a hook runs: `omerta check` at the root, for a subfolder and in it, each
+# with its exit code after what it printed.
+_HOOK = """
+import os
+from omerta.cli import main
+
+for folder, args in ((".", ["check"]), (".", ["-C", "frontend", "check"]), ("frontend", ["check"])):
+    os.chdir(folder)
+    print(main(args), flush=True)
+"""
+
+
+def _hook(repo: Repo, seen: Path) -> None:
+    """A pre-commit hook that writes what omerta finds to ``seen``, and refuses the commit."""
+    script = seen.with_suffix(".py")
+    script.write_text(_HOOK, encoding="utf-8")
+    hook = repo.path / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    python, run, output = (Path(path).as_posix() for path in (sys.executable, script, seen))
+    hook.write_bytes(f"#!/bin/sh\n'{python}' '{run}' > '{output}' 2>&1\nexit 1\n".encode())
+    hook.chmod(0o755)
+
+
+def _commit_refused(repo: Repo, folder: Path, *args: str) -> None:
+    """Run ``git commit``, which the hook refuses."""
+    with pytest.raises(subprocess.CalledProcessError):
+        repo.git("commit", "-q", "-m", "change", *args, cwd=folder)
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["main worktree", "linked worktree"])
+def test_a_hook_finds_the_env_files_of_the_root_wherever_it_runs(
+    project: Repo, tmp_path: Path, linked: bool
+):
+    project.write("frontend/a.js", "x\n")
+    project.add("frontend/a.js")
+    project.commit("start")
+    folder = project.path
+    if linked:
+        # There `git commit` gives its hooks GIT_DIR, and git takes the folder
+        # it runs in for the root.
+        folder = tmp_path / "linked"
+        project.git("worktree", "add", "-q", str(folder), "-b", "linked")
+        (folder / ".env").write_bytes((project.path / ".env").read_bytes())
+    seen = tmp_path / "seen.txt"
+    _hook(project, seen)
+    (folder / "frontend" / "a.js").write_text(f"{_KEY}\n", encoding="utf-8")
+    found = "frontend/a.js:1: API_KEY (from .env)\n1\n" * 3
+    # Each writes an index of its own, which GIT_INDEX_FILE names, but the last.
+    _commit_refused(project, folder, "-a")
+    assert seen.read_text(encoding="utf-8") == found
+    _commit_refused(project, folder / "frontend", "a.js")
+    assert seen.read_text(encoding="utf-8") == found
+    project.git("add", "frontend/a.js", cwd=folder)
+    _commit_refused(project, folder / "frontend")
+    assert seen.read_text(encoding="utf-8") == found
 
 
 def test_a_value_in_a_path_is_found_and_never_shown(project: Repo, omerta):

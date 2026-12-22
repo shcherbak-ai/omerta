@@ -172,6 +172,7 @@ class Git:
         self.version = tuple(int(part or 0) for part in match.groups())
         if self.version < MINIMUM_VERSION:
             raise OmertaError(f"git {_dotted(self.version)} is older than 2.31, which omerta needs")
+        self._drop_git_dir()
         cdup = self.run("rev-parse", "--show-cdup", cwd=self.folder)
         cdup = cdup.decode("utf-8", "surrogateescape").strip()
         self.top = os.path.normpath(os.path.join(self.folder, cdup))
@@ -185,6 +186,26 @@ class Git:
                 f"this repository is a partial clone, where git {_dotted(self.version)} can fetch "
                 "objects it reads: omerta needs git 2.45 or later here"
             )
+
+    def _drop_git_dir(self) -> None:
+        """Run git without ``GIT_DIR`` where git finds the same repository without it.
+
+        In a linked worktree, and wherever ``.git`` is a file, ``git commit``
+        gives its hooks ``GIT_DIR`` and no ``GIT_WORK_TREE``, and git then takes
+        the folder it runs in for the root: from a subfolder, omerta would read
+        no env file of the root. One that names another repository is kept.
+        """
+        if "GIT_DIR" not in self.env or "GIT_WORK_TREE" in self.env:
+            return
+        without = {name: value for name, value in self.env.items() if name != "GIT_DIR"}
+        command = ("rev-parse", "--absolute-git-dir")
+        named = self.run(*command, cwd=self.folder)
+        try:
+            found = Git(self.executable, self.folder, without).run(*command)
+        except GitError:  # the folder is in no repository
+            return
+        if _real(os.fsdecode(found.rstrip(b"\n"))) == _real(os.fsdecode(named.rstrip(b"\n"))):
+            self.env = without
 
     def is_partial_clone(self) -> bool:
         """Whether the repository has a promisor remote, from which git fetches lazily.
