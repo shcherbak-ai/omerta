@@ -148,6 +148,28 @@ def test_content_longer_than_hyperscan_scans_at_once_is_searched_whole(
     assert matcher.search(bytes(45) + key[:-1]) == {0: Hit(53, "url")}
 
 
+def test_a_form_with_a_nul_is_searched_for_whole():
+    # Hyperscan's binding cuts a literal at its first NUL, and refuses an empty one.
+    inside, ahead = b"abc\0defghijkl", b"\0s\0k\0-\0t"
+    searched = [
+        _target((inside, "plain"), variable="A"),
+        _target((ahead, "plain"), variable="B"),
+        _target((b"abc", "plain"), variable="C"),
+    ]
+    matcher = Matcher(searched)
+    # The part before the NUL is not the form.
+    assert matcher.search(b"one\ntwo\nthe abc of things\n") == {2: Hit(12, "plain")}
+    assert matcher.search(b"abc abc\0defghijkl" + ahead) == {
+        0: Hit(4, "plain"),
+        1: Hit(17, "plain"),
+        2: Hit(0, "plain"),
+    }
+    # With no literal at all, there is still the search of the whole form.
+    alone = Matcher([searched[1]])
+    assert alone.search(b"s\0k" + ahead) == {0: Hit(3, "plain")}
+    assert alone.search(b"sk-t") == {}
+
+
 def test_with_nothing_to_search_for_nothing_is_found():
     assert Matcher([]).search(b"anything at all") == {}
     assert Matcher([_target((b"absent-value", "plain"))]).search(b"") == {}
@@ -171,19 +193,20 @@ def test_a_target_never_shows_its_forms():
     assert _KEY not in repr(_target((_KEY.encode(), "plain")))
 
 
-# The forms of an example are cut from one short text of two letters, often
-# the whole of it, so that they overlap each other and themselves (`aba` in
-# `ababa`), share prefixes, lie inside each other, start at one position and
-# repeat. No `<`, `|`, `>` or capital letter: those are the redaction's own,
-# and variables are named in capitals.
+# The forms of an example are cut from one short text of two letters, and of
+# NULs too in half of them, often the whole of it, so that they overlap each
+# other and themselves (`aba` in `ababa`), share prefixes, lie inside each
+# other, start at one position and repeat. No `<`, `|`, `>` or capital letter:
+# those are the redaction's own, and variables are named in capitals.
 _KINDS = st.sampled_from(["plain", "url", "json", "base64"])
-_NOISE = st.text("ab%", min_size=1, max_size=3).map(str.encode)
+_NOISE = st.text("ab%\0", min_size=1, max_size=3).map(str.encode)
 
 
 @st.composite
 def _example(draw: st.DrawFn) -> tuple[list[Target], bytes]:
     """Targets of one or two values each, built as ``targets`` builds them, and content."""
-    text = draw(st.text("ab", min_size=3, max_size=8)).encode()
+    alphabet = draw(st.sampled_from(["ab", "ab\0"]))
+    text = draw(st.text(alphabet, min_size=3, max_size=8)).encode()
     parts = {
         text[start:end] for start in range(len(text)) for end in range(start + 1, len(text) + 1)
     }

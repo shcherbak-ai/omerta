@@ -99,10 +99,11 @@ class Matcher:
 
     Each form is a literal reported at its first occurrence only, which is all a
     search needs: a form's first end, less its length, is its first position.
-    A form longer than Hyperscan takes (``LITERAL_LIMIT``) has its start as its
-    literal: content without that start is without the form, and content with
-    it is searched for the whole form from there. Content longer than Hyperscan
-    scans at once is given to it in windows (``WINDOW``).
+    A form that Hyperscan does not take whole, longer than ``LITERAL_LIMIT`` or
+    with a NUL, has the start that it takes as its literal (:func:`_literal`):
+    content without that start is without the form, and content with it is
+    searched for the whole form from there. Content longer than Hyperscan scans
+    at once is given to it in windows (``WINDOW``).
     """
 
     def __init__(self, searched: list[Target]) -> None:
@@ -110,8 +111,10 @@ class Matcher:
         # For each form, every target that has it: the target's index, the
         # value's index, the form's rank in the target, and its kind.
         self._owners: list[list[tuple[int, int, int, str]]] = []
-        # For each literal, the forms that it is or that it starts.
-        started: dict[bytes, list[int]] = {}
+        # For each literal, the forms that it is or that it starts. The empty
+        # one, that of a form that starts with a NUL, is not for Hyperscan: it
+        # is where any content starts.
+        self._started: dict[bytes, list[int]] = {}
         numbers: dict[bytes, int] = {}
         for index, target in enumerate(searched):
             for rank, value, form, kind in target.members:
@@ -119,18 +122,19 @@ class Matcher:
                     numbers[form] = len(self._forms)
                     self._forms.append(form)
                     self._owners.append([])
-                    started.setdefault(form[:LITERAL_LIMIT], []).append(numbers[form])
+                    self._started.setdefault(_literal(form), []).append(numbers[form])
                 self._owners[numbers[form]].append((index, value, rank, kind))
-        self._started = list(started.values())
-        self._longest = max(map(len, started), default=0)
+        self._literals = [literal for literal in self._started if literal]
+        self._anywhere = {b"": 0} if b"" in self._started else {}
+        self._longest = max(map(len, self._literals), default=0)
         self._database = None
-        if started:
+        if self._literals:
             self._database = hyperscan.Database(mode=hyperscan.HS_MODE_BLOCK)
             self._database.compile(
-                expressions=list(started),
-                ids=list(range(len(started))),
-                elements=len(started),
-                flags=[hyperscan.HS_FLAG_SINGLEMATCH] * len(started),
+                expressions=self._literals,
+                ids=list(range(len(self._literals))),
+                elements=len(self._literals),
+                flags=[hyperscan.HS_FLAG_SINGLEMATCH] * len(self._literals),
                 literal=True,
             )
 
@@ -142,15 +146,32 @@ class Matcher:
             the value's index, its first occurrence. At one position, the form
             listed first wins.
         """
-        if self._database is None:
-            return {}
-        ends: dict[int, int] = {}
+        found: dict[int, dict[int, Occurrence]] = {}
+        for literal, start in self._starts(data).items():
+            for form in self._started[literal]:
+                whole = self._forms[form]
+                # Where the literal is the form's start only, no occurrence of
+                # the form comes before the first of its start.
+                position = start if whole == literal else data.find(whole, start)
+                if position < 0:
+                    continue
+                for index, value, rank, kind in self._owners[form]:
+                    values = found.setdefault(index, {})
+                    if value not in values or (position, rank) < values[value][:2]:
+                        values[value] = (position, rank, kind)
+        return found
 
+    def _starts(self, data: bytes) -> dict[bytes, int]:
+        """Where each literal that is in ``data`` first starts: the empty one, at its start."""
+        starts = dict(self._anywhere)
+        if self._database is None:
+            return starts
         window = 0
 
-        def matched(literal: int, start: int, end: int, *_: object) -> None:
-            """Note where a literal first ends (its flags and context are not used)."""
-            ends.setdefault(literal, window + end)
+        def matched(number: int, start: int, end: int, *_: object) -> None:
+            """Note where a literal first starts, from where it ends (``start`` is not given)."""
+            literal = self._literals[number]
+            starts.setdefault(literal, window + end - len(literal))
 
         # Each window goes on past its end by the longest literal less a byte, so
         # that it holds whole every occurrence that starts in it: a literal's
@@ -160,27 +181,20 @@ class Matcher:
             self._database.scan(
                 data[window : window + WINDOW + self._longest - 1], match_event_handler=matched
             )
-        found: dict[int, dict[int, Occurrence]] = {}
-        for literal, end in ends.items():
-            for form in self._started[literal]:
-                whole = self._forms[form]
-                if len(whole) <= LITERAL_LIMIT:
-                    position = end - len(whole)
-                else:
-                    # The literal is the form's start only, and no occurrence
-                    # of the form comes before the first of its start.
-                    position = data.find(whole, end - LITERAL_LIMIT)
-                    if position < 0:
-                        continue
-                for index, value, rank, kind in self._owners[form]:
-                    values = found.setdefault(index, {})
-                    if value not in values or (position, rank) < values[value][:2]:
-                        values[value] = (position, rank, kind)
-        return found
+        return starts
 
     def search(self, data: bytes) -> dict[int, Hit]:
         """The first occurrence of each target found in ``data``, by its index."""
         return {index: first(values) for index, values in self.occurrences(data).items()}
+
+
+def _literal(form: bytes) -> bytes:
+    """The start of a form that Hyperscan takes as a literal, the whole form for most.
+
+    Its binding cuts a literal at a NUL, and refuses an empty one, which a form
+    that starts with a NUL has here.
+    """
+    return form[:LITERAL_LIMIT].partition(b"\0")[0]
 
 
 def first(values: dict[int, Occurrence]) -> Hit:

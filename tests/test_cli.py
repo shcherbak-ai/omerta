@@ -278,6 +278,28 @@ def test_findings_go_to_stdout_and_errors_to_stderr(
     assert (quiet.code, quiet.out, quiet.err) == (2, "", "omerta: stopped\n")
 
 
+def test_a_value_with_a_nul_is_found_where_it_is_whole(omerta, repo: Repo):
+    repo.write(".env", b"KEY=abc\0defghijkl\n")
+    repo.write("a.txt", "one\ntwo\nthe abc of things\nfour\nfive\n")
+    repo.write("b.bin", b"one\nthe abc\nabc\0defghijkl\n")
+    repo.add("a.txt", "b.bin")
+    result = omerta("check", cwd=repo.path)
+    assert (result.code, result.lines, result.err) == (1, ["b.bin:3: KEY (from .env)"], "")
+
+
+def test_an_env_file_in_utf16_without_a_byte_order_mark_is_read_as_it_is(omerta, repo: Repo):
+    # As UTF-8, each of its characters is followed by a NUL, in the values too:
+    # they match text written the same way, and no ordinary one.
+    repo.write(".env", f"KEY={_KEY}\n".encode("utf-16-le"))
+    repo.write("app.py", f'KEY = "{_KEY}"\n')
+    repo.write("wide.txt", f"\nexport KEY={_KEY}\n".encode("utf-16-le"))
+    repo.add("app.py", "wide.txt")
+    result = omerta("check", cwd=repo.path)
+    assert (result.code, result.err) == (1, "")
+    assert [line.partition(":")[0] for line in result.lines] == ["wide.txt"]
+    result.assert_silent_about(_KEY, "\0".join(_KEY))
+
+
 def test_the_entry_point_exits_with_the_code_of_main(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sys, "argv", ["omerta", "--version"])
     assert cli.main() == 0
