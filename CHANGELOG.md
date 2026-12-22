@@ -4,6 +4,48 @@ All notable changes to this project will be documented in this file. Each versio
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- A variable's name in a finding has a value of the env files replaced by that value's variable, as a path has: with `SERVICE=PAYMENTS_API`, a finding of `PAYMENTS_API_TOKEN` named it in full, and so showed the value of `SERVICE`; it is now `<SERVICE>_TOKEN`. If you read `variable` from `--json`, expect this form where a value is part of a name.
+- A pattern that ends in `/**` matches what is under the folder only, as in `.gitignore`: `secrets/**` matched a tracked file named `secrets`, which was reported as a tracked env file though it was never read for values. To have the file too, add a pattern of its own (`secrets`).
+- Inside the git directory (`.git`, `.git/hooks`, a linked worktree's folder in it), omerta ends with an error, exit code `2`. It took that folder for the root, read no env file there, and passed.
+- Every argument after the first `--` is a PATH, wherever the `--` is: `omerta -- check`, which ran `check`, is a usage error.
+
+### Fixed
+
+Cases where a leak passed:
+
+- In a hook of a linked worktree, `omerta -C frontend check`, or omerta run from a subfolder, read no env file of the root and passed a staged secret: `git commit` gives its hooks `GIT_DIR` alone there, with which git takes the folder it runs in for the root.
+- After `git add -N .env`, the env file counted as tracked and its values were no longer searched for, so that a key staged in another file passed. An entry of `git add -N` holds no content: its file stays a source, and nothing of it is reported.
+- With `diff.ignoreSubmodules` set to `all`, or `ignore = all` in `.gitmodules`, a value in the path of a submodule passed `check` and `history`.
+- `omerta history` did not report a tracked env file that a commit puts in the place of a submodule.
+- Of content of 4 GiB or more, only a part was searched.
+- A value with a NUL character was reported wherever its part before the NUL was, and a value that starts with one ended every run with an unexpected error: each value of an env file in UTF-16 without a byte order mark does.
+- With a key given twice, a form that two of its values share, such as a URL with and without its trailing slash, counted for the first only: `omerta history` passed over a commit that wrote the second, or reported a value again that the replaced version already held.
+- `omerta docker` took a Dockerfile whose first instruction goes on in the next line (`FROM\` and an indented `scratch`) for a note, and passed.
+- `omerta docker` passed where a Dockerfile or a `.dockerignore` is a symbolic link that Docker follows otherwise than the disk does. It now follows the links as Docker's client, which sends the files, and its builder, which reads them, each do: a Dockerfile that links to `../recipe` is `recipe` in its own folder, a target is cleaned as text before its links are followed (`sub/../rules` is `rules`), and through a chain of links to folders the builder looks for the ignore file where the client did not send it, so that there is none.
+- A linked ignore file or Dockerfile whose name has glob characters counts only where Docker's client, which reads the names it is asked for as patterns, sends it: a `.dockerignore` that links to `r[1]` does not arrive, unless another name matches it. omerta took it for the ignore file and passed, or took a Dockerfile that Docker builds for none. A Dockerfile whose own ignore file links to a name that Docker refuses as a pattern (`r[1`) is no build, as Docker cannot build it.
+- On a disk that opens a name in any case, `omerta docker` judged a linked env file by the link's spelling, not by the name that its folder lists and that Docker sends.
+- On Windows, a `.dockerignore` pattern with a `:` is cleaned as Go cleans it: `.\[[:alpha:]]\..\.env` matches nothing to Docker, which copies `.env`, and omerta passed; and `[:alpha:]/.env` leaves out `a/.env`, which omerta reported.
+
+Values in errors:
+
+- A usage error showed what argparse leaves of an argument once it has read an option from it: for a file named `-quarterly.json`, the rest after `-q`, which holds no whole value to hide. So did the error for a `-C` folder that does not exist.
+- A name with a quote, a backslash, a control character or a no-break space was escaped before the values were hidden in it, so that none was.
+- An error hides the values of tracked env files and of those that `--env-file` names too, and a folder that cannot be listed no longer ends the reading of the values to hide.
+
+Other:
+
+- `omerta check a.py --json -- b.py` was a usage error: the PATHs can come before, between and after the options.
+- `omerta history` prints what it found before an error, as `check` does. It printed the error alone.
+- With stdout closed (`>&-`) or on a full disk, a run ended in a traceback. A closed stdout takes nothing and leaves the exit code as it is; a stdout that cannot be written is an error, exit code `2`.
+- An argument with half of a character, which Windows allows, ended in a traceback: it is a usage error.
+- A `.dockerignore` pattern with many stars, such as `*a*a*a*a*a*a*a*a*b`, kept `omerta docker` running without end on an env file with a long name. Patterns are now matched in a time that their length bounds. More than 1,000 copies of one item in a pattern are an error, as they are to Docker.
+- On Windows, a large blob is read in pieces: one of 256 MiB took 15 seconds, and takes 1.
+- `omerta check` with thousands of PATHs, as pre-commit passes with `--all-files`, compared each with every index entry: 2,858 PATHs against 20,000 entries took 8.7 seconds, and take 0.3.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added
@@ -51,6 +93,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - A pre-commit hook, `omerta`.
 - Its two dependencies, python-dotenv and hyperscan, pinned to exact versions: a new release of either reaches users only through a release of omerta.
 
+[Unreleased]: https://github.com/shcherbak-ai/omerta/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/shcherbak-ai/omerta/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/shcherbak-ai/omerta/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/shcherbak-ai/omerta/compare/v0.1.1...v0.1.2
