@@ -7,7 +7,7 @@
 
 ## Setup
 
-Requires [uv](https://docs.astral.sh/uv/), which installs the Python, git 2.31+, and [Node.js](https://nodejs.org/) 22 or newer for the development tools that `package.json` lists: markdownlint, which a pre-commit hook runs, the stylesheet of the README preview, and the agents' browser. None of them is part of the package, and none runs a script when it is installed (`ignore-scripts` in `.npmrc`).
+Requires [uv](https://docs.astral.sh/uv/), which installs the Python, git 2.31+, and [Node.js](https://nodejs.org/) 22 or newer with npm 11.10 or newer (Node 22 brings npm 10: `npm install -g npm`) for the development tools that `package.json` lists: markdownlint, which a pre-commit hook runs, the stylesheet of the README preview, and the agents' browser. None of them is part of the package, and none runs a script when it is installed (`ignore-scripts` in `.npmrc`).
 
 ```bash
 git clone https://github.com/shcherbak-ai/omerta.git
@@ -48,7 +48,7 @@ Manual run:
 uv run pre-commit run --all-files
 ```
 
-The cooldown is `exclude-newer` in `pyproject.toml` and `min-release-age` in `.npmrc`. The advisories hook accepts only the advisories listed with their reasons in `ACCEPTED_ADVISORIES` in [scripts/check_advisories.py](scripts/check_advisories.py), where one whose fix waits out the cooldown is accepted until the cooldown admits the fix. It asks osv.dev at each commit, as an advisory can come out at any time, so it can fail on a change that touches no dependency: then commit with `SKIP=advisories git commit …`, and the maintainer upgrades the dependencies. CI's checks skip it. A daily workflow on `main` (`advisories.yml`) runs it with `--runtime`, for the package's own dependencies only: users install them at the pinned versions, so an advisory there calls for a release.
+The cooldown is `exclude-newer` in `pyproject.toml` and `min-release-age` in `.npmrc`, which npm applies from 11.10: an older npm ignores the line, and the advisories hook fails where it finds one. The hook accepts only the advisories listed with their reasons in `ACCEPTED_ADVISORIES` in [scripts/check_advisories.py](scripts/check_advisories.py), where one whose fix waits out the cooldown is accepted until the cooldown admits the fix. It asks osv.dev at each commit, as an advisory can come out at any time, so it can fail on a change that touches no dependency: then commit with `SKIP=advisories git commit …`, and the maintainer upgrades the dependencies. CI's checks skip it. A daily workflow on `main` (`advisories.yml`) runs it with `--runtime`, for the package's own dependencies only: users install them at the pinned versions, so an advisory there calls for a release.
 
 ## Tests
 

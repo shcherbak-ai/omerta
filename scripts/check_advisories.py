@@ -4,14 +4,15 @@ locked version, nor uv, has an advisory at osv.dev.
 A release enters the lockfiles only ``COOLDOWN_DAYS`` after its upload, when a
 compromised one has been found and removed. uv takes the cutoff from
 ``[tool.uv] exclude-newer`` of ``pyproject.toml``, npm from ``min-release-age``
-of ``.npmrc``, and the check fails when either is missing or is another span.
+of ``.npmrc``, and the check fails when either is missing or is another span,
+or when the npm found here is older than the first that applies the setting.
 While the newest version of ``uv.lock`` is younger than the cooldown,
 ``exclude-newer`` can be a fixed date, past which nothing enters ``uv.lock``:
 the check warns of it until every version of ``uv.lock`` is older than the
 cooldown, and then fails until it is set to the span. A security fix taken
-inside the cooldown is an ``exclude-newer-package`` entry with the date of its
-upload: the check warns of it while the cooldown would hold the fix out, and
-then fails until it is removed.
+inside the cooldown is an ``exclude-newer-package`` entry with the time of its
+upload, offset included: the check warns of it while the cooldown would hold
+the fix out, and then fails until it is removed.
 
 It asks osv.dev for the advisories of each version of ``uv.lock`` and
 ``package-lock.json``, of the uv that the workflows pin (``UV_VERSION``), and
@@ -64,9 +65,9 @@ COOLDOWN_DAYS = 7
 # The advisories of checked versions that the check accepts, by their IDs at
 # osv.dev, each with its reason: a vulnerability that no version the ranges
 # admit fixes. Where the fix waits out the cooldown, the entry also carries its
-# upload, in UTC: the check fails once the cooldown admits it, so that the fix
-# is taken and the entry removed. A report of a malicious package (MAL-) is
-# never accepted.
+# upload, a time with its offset (``2026-01-31T15:04:05Z``): the check fails
+# once the cooldown admits it, so that the fix is taken and the entry removed. A
+# report of a malicious package (MAL-) is never accepted.
 ACCEPTED_ADVISORIES: dict[str, tuple[str, str | None]] = {
     "GHSA-238p-pmpm-9mq7": (
         "katex, through markdownlint: low severity, fixed in 0.18.2 only, which "
@@ -74,6 +75,10 @@ ACCEPTED_ADVISORIES: dict[str, tuple[str, str | None]] = {
         None,
     ),
 }
+
+# The first npm that applies ``min-release-age``: an older one reads the line
+# of .npmrc as a setting it does not know, and installs releases of the day.
+NPM_WITH_COOLDOWN = (11, 10)
 
 # The batch query of osv.dev, for the advisories of many versions at once.
 OSV_QUERY_BATCH = "https://api.osv.dev/v1/querybatch"
@@ -89,6 +94,34 @@ class _CheckError(Exception):
 def _is_date(value: object) -> bool:
     """Whether an ``exclude-newer`` value is a fixed date, not a span."""
     return isinstance(value, str) and re.match(r"\d{4}-\d{2}-\d{2}", value) is not None
+
+
+def _moment(value: object) -> datetime.datetime | None:
+    """An upload's time in UTC, or None for a value without a time or an offset.
+
+    A date alone is refused: uv reads it as the end of that day in the time
+    zone of the machine, so that it names another moment on each of them.
+    """
+    if not isinstance(value, str) or "T" not in value.upper():
+        return None
+    try:
+        moment = datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return None if moment.tzinfo is None else moment.astimezone(datetime.UTC)
+
+
+def _npm_version() -> tuple[str, tuple[int, ...]] | None:
+    """The version of the npm found here, as it prints it and as numbers; None without one."""
+    npm = shutil.which("npm")
+    if npm is None:
+        return None
+    # npm by the absolute path found, with an argument of its own
+    output = subprocess.run(  # noqa: S603  # nosec B603
+        [npm, "--version"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+).*", output)
+    return (output, tuple(int(part) for part in match.groups())) if match else None
 
 
 def _newest_upload(lock: dict, exempt: dict) -> datetime.datetime:
@@ -119,15 +152,14 @@ def _cooldown(pyproject: dict, lock: dict, now: datetime.datetime) -> tuple[list
     cutoff = settings.get("exclude-newer")
     exempt = settings.get("exclude-newer-package", {})
     for name, until in exempt.items():
-        if not _is_date(until):
+        moment = _moment(until)
+        if moment is None:
             findings.append(
                 f"pyproject.toml: [tool.uv.exclude-newer-package] {name} = {until!r}: "
-                "give it the date of the upload of the fix"
+                "give it the time of the last upload of the fix, with its offset "
+                "(2026-01-31T15:04:05Z)"
             )
             continue
-        moment = datetime.datetime.fromisoformat(until)
-        # uv reads a date without an offset as UTC.
-        moment = moment.replace(tzinfo=moment.tzinfo or datetime.UTC).astimezone(datetime.UTC)
         due = moment + cooldown
         if now >= due:
             findings.append(
@@ -165,6 +197,13 @@ def _cooldown(pyproject: dict, lock: dict, now: datetime.datetime) -> tuple[list
     match = re.search(r"^\s*min-release-age\s*=\s*(\d+)\s*$", text, re.MULTILINE)
     if match is None or int(match[1]) != COOLDOWN_DAYS:
         findings.append(f".npmrc: set min-release-age={COOLDOWN_DAYS}")
+    npm = _npm_version()
+    if npm is not None and npm[1][:2] < NPM_WITH_COOLDOWN:
+        wanted = ".".join(str(part) for part in NPM_WITH_COOLDOWN)
+        findings.append(
+            f"npm {npm[0]} does not apply min-release-age: change package-lock.json "
+            f"with npm {wanted} or later"
+        )
     return findings, warnings
 
 
@@ -182,9 +221,15 @@ def _waiting_fixes(now: datetime.datetime) -> tuple[list[str], list[str]]:
     findings = []
     warnings = []
     for (upload, reason), advisories in waiting.items():
-        moment = datetime.datetime.fromisoformat(upload)
-        due = moment.replace(tzinfo=moment.tzinfo or datetime.UTC) + cooldown
         listed = ", ".join(advisories)
+        moment = _moment(upload)
+        if moment is None:
+            findings.append(
+                f"{listed}: give the upload of the fix as a time with its offset "
+                f"(2026-01-31T15:04:05Z), not {upload!r}"
+            )
+            continue
+        due = moment + cooldown
         if now >= due:
             findings.append(f"{listed}: the cooldown admits the fix now ({reason}): remove them")
         else:
@@ -221,8 +266,9 @@ def _checked_packages(lock: dict) -> list[tuple[str, str, str]]:
     }
     python.update(("uv", version) for version in _uv_versions())
     entries = json.loads((ROOT / "package-lock.json").read_text(encoding="utf-8"))["packages"]
+    # An alias is installed under its own name, and names its package in `name`.
     npm = {
-        (path.rsplit("node_modules/", 1)[-1], entry["version"])
+        (entry.get("name") or path.rsplit("node_modules/", 1)[-1], entry["version"])
         for path, entry in entries.items()
         if path and "version" in entry and not entry.get("link")
     }
