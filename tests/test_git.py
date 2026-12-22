@@ -96,16 +96,17 @@ def test_git_runs_with_literal_pathspecs_no_lazy_fetch_and_the_index_it_is_given
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("GIT_INDEX_FILE", ".git/next-index")
-    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
-    monkeypatch.setenv("GIT_ICASE_PATHSPECS", "1")
+    # git refuses each of these beside the literal one.
+    refused = ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")
+    for name in refused:
+        monkeypatch.setenv(name, "1")
     env = environment()
     # git reads a relative one from the root, where omerta runs it.
     assert env["GIT_INDEX_FILE"] == ".git/next-index"
     assert env["GIT_NO_LAZY_FETCH"] == "1"
     assert env["GIT_LITERAL_PATHSPECS"] == "1"
     assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
-    assert "GIT_GLOB_PATHSPECS" not in env
-    assert "GIT_ICASE_PATHSPECS" not in env
+    assert not env.keys() & set(refused)
 
 
 def test_an_index_file_that_is_not_there_is_an_error(repo: Repo, monkeypatch: pytest.MonkeyPatch):
