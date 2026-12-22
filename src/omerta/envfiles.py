@@ -7,8 +7,9 @@ import errno
 import fnmatch
 import io
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from dotenv.parser import parse_stream
@@ -27,6 +28,9 @@ _JUNCTION = 0xA0000003
 # (ERROR_CANT_RESOLVE_FILENAME).
 _NOWHERE = (errno.ELOOP, errno.ENOTDIR)
 _NOWHERE_ON_WINDOWS = (123, 1921)
+
+Listed = Callable[[tuple[str, ...]], list[tuple[str, bool]]]
+"""What lists a folder, given as its parts: each name in it, and whether it is a folder."""
 
 
 @dataclass(frozen=True)
@@ -61,12 +65,12 @@ def find(top: Path, patterns: tuple[Pattern, ...], tracked: set[bytes]) -> list[
     """
     return [
         EnvFile(path, top.joinpath(*parts))
-        for path, parts in _matching(top, patterns)
+        for path, parts in _matching(patterns, partial(_entries, top))
         if not is_swap_file(parts[-1]) and os.fsencode(path) not in tracked
     ]
 
 
-def every(top: Path, patterns: tuple[Pattern, ...]) -> list[str]:
+def every(top: Path, patterns: tuple[Pattern, ...], *, lenient: bool = False) -> list[str]:
     """The paths of every env file of the working tree, tracked or not, as Docker sees them.
 
     They are found as :func:`find` finds them, but for a swap file, which holds
@@ -74,14 +78,21 @@ def every(top: Path, patterns: tuple[Pattern, ...]) -> list[str]:
     its own (a submodule, a nested repository), which is entered: Docker
     copies it as any other. A template is left out.
 
+    Args:
+        top: The root of the repository.
+        patterns: The env file patterns, in order.
+        lenient: Whether to pass over a folder that cannot be listed, where
+            the files elsewhere are wanted all the same.
+
     Returns:
         The paths relative to the root, with ``/``, in the order of the
         patterns, then of the paths.
 
     Raises:
-        OmertaError: A folder on the way cannot be listed.
+        OmertaError: A folder on the way cannot be listed, unless ``lenient``.
     """
-    return [path for path, _ in _matching(top, patterns, nested=True)]
+    listed = partial(_entries, top, nested=True, lenient=lenient)
+    return [path for path, _ in _matching(patterns, listed)]
 
 
 def files(top: Path, folder: str) -> list[str]:
@@ -97,15 +108,12 @@ def files(top: Path, folder: str) -> list[str]:
 
 
 def _matching(
-    top: Path, patterns: tuple[Pattern, ...], nested: bool = False
+    patterns: tuple[Pattern, ...], listed: Listed
 ) -> Iterator[tuple[str, tuple[str, ...]]]:
-    """Each file of the working tree that matches a pattern but is no template, once.
-
-    ``nested`` enters the folders that hold a ``.git`` of their own.
-    """
+    """Each file that matches a pattern but is no template, once, as ``listed`` lists folders."""
     seen: set[str] = set()
     for pattern in patterns:
-        for parts in sorted(set(_walk(top, (), pattern.parts, nested))):
+        for parts in sorted(set(_walk(listed, (), pattern.parts))):
             path = "/".join(parts)
             if path not in seen and not is_template(parts[-1]):
                 seen.add(path)
@@ -163,35 +171,38 @@ def _decode(data: bytes) -> str | None:
 
 
 def _walk(
-    top: Path, folder: tuple[str, ...], rest: tuple[str, ...], nested: bool
+    listed: Listed, folder: tuple[str, ...], rest: tuple[str, ...]
 ) -> Iterator[tuple[str, ...]]:
     """The files under ``folder`` whose paths match the remaining pattern parts."""
     head, tail = rest[0], rest[1:]
-    entries = _entries(top, folder, nested)
+    entries = listed(folder)
     if head == "**":
         if tail:
-            yield from _walk(top, folder, tail, nested)
+            yield from _walk(listed, folder, tail)
         else:
             yield from ((*folder, name) for name, is_folder in entries if not is_folder)
         for name, is_folder in entries:
             if is_folder:
-                yield from _walk(top, (*folder, name), rest, nested)
+                yield from _walk(listed, (*folder, name), rest)
         return
     for name, is_folder in entries:
         if not fnmatch.fnmatchcase(name, head):
             continue
         if tail and is_folder:
-            yield from _walk(top, (*folder, name), tail, nested)
+            yield from _walk(listed, (*folder, name), tail)
         elif not tail and not is_folder:
             yield (*folder, name)
 
 
-def _entries(top: Path, folder: tuple[str, ...], nested: bool = False) -> list[tuple[str, bool]]:
+def _entries(
+    top: Path, folder: tuple[str, ...], *, nested: bool = False, lenient: bool = False
+) -> list[tuple[str, bool]]:
     """The folders and files of a folder: each name, and whether it is a folder.
 
     Left out are ``.git``, a folder holding a ``.git`` of its own unless
     ``nested``, a symbolic link to a folder, a Windows junction, and what is
-    neither a folder nor a file.
+    neither a folder nor a file. A folder that cannot be listed is an error,
+    or if ``lenient``, one with nothing in it.
     """
     path = top.joinpath(*folder)
     entries = []
@@ -208,6 +219,8 @@ def _entries(top: Path, folder: tuple[str, ...], nested: bool = False) -> list[t
                 elif _is_file(entry):
                     entries.append((entry.name, False))
     except OSError as error:
+        if lenient:
+            return []
         name = quote(os.fsencode("/".join(folder) or "."))
         raise OmertaError(f"folder {name} cannot be listed ({error.strerror})") from None
     return entries

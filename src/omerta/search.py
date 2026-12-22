@@ -9,6 +9,7 @@ import hyperscan
 from omerta.config import Settings
 from omerta.envfiles import EnvFile, read
 from omerta.forms import forms
+from omerta.output import escape
 
 Member = tuple[int, int, bytes, str]
 """A form: its rank among the target's forms, its value's index, its bytes and its kind."""
@@ -211,19 +212,34 @@ def line_of(data: bytes, position: int) -> int:
     return data.count(b"\n", 0, position) + 1
 
 
-def redact(data: bytes, searched: list[Target]) -> bytes:
+def _written(form: bytes) -> set[bytes]:
+    """A form as the text of an error can have it: as it is, and as two quotings write it.
+
+    An error's message quotes a name (:func:`omerta.output.quote`) before the
+    values are hidden in it, and those of argparse and tomllib have what they
+    name as ``repr`` writes it, where a ``'`` is escaped only beside a ``"``.
+    """
+    text = form.decode("utf-8")
+    shown = repr(f'"{text}')[2:-1]
+    return {each.encode() for each in (text, escape(text), shown, shown.replace("\\'", "'"))}
+
+
+def redact(data: bytes, searched: list[Target], *, escaped: bool = False) -> bytes:
     """``data`` with each occurrence of a form replaced by its variable's name.
 
     Overlapping occurrences are replaced together, by the names of their
-    variables (``<A|B>``), so that no part of a value is left.
+    variables (``<A|B>``), so that no part of a value is left. With
+    ``escaped``, for the text of an error, a form is found as it is written
+    there too (:func:`_written`).
     """
     spans = []
     for target in searched:
         for form, _ in target.forms:
-            start = data.find(form)
-            while start >= 0:
-                spans.append((start, start + len(form), target.variable))
-                start = data.find(form, start + 1)
+            for each in _written(form) if escaped else (form,):
+                start = data.find(each)
+                while start >= 0:
+                    spans.append((start, start + len(each), target.variable))
+                    start = data.find(each, start + 1)
     pieces = []
     done = 0
     merged: list[tuple[int, int, list[str]]] = []

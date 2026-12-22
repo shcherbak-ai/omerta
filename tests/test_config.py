@@ -94,7 +94,7 @@ def test_settings_in_both_files_are_an_error(tmp_path: Path):
 @pytest.mark.parametrize(
     ("text", "problem"),
     [
-        ("colour = 1", "unknown setting 'colour'"),
+        ("colour = 1", "unknown setting colour"),
         ("env-files = []", "env-files must be a non-empty list"),
         ('env-files = ".env"', "env-files must be a non-empty list"),
         ("env-files = [1]", "env-files must be a non-empty list"),

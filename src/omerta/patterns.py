@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from collections.abc import Sequence
 
 from omerta.errors import OmertaError
+from omerta.output import quote
 
 DEFAULT_PATTERNS = (".env", ".env.*")
 
@@ -60,18 +62,19 @@ def _parse(text: str) -> tuple[str, ...]:
     """The parts of a pattern, or an error that says what is wrong with it."""
     if not text:
         raise OmertaError("an env file pattern is empty")
+    name = quote(os.fsencode(text))
     if text.startswith("/") or _DRIVE.match(text):
-        raise OmertaError(f"env file pattern {text!r} is absolute: write it from the root")
+        raise OmertaError(f"env file pattern {name} is absolute: write it from the root")
     if "\\" in text:
-        raise OmertaError(f"env file pattern {text!r} has a backslash: separate folders with /")
+        raise OmertaError(f"env file pattern {name} has a backslash: separate folders with /")
     parts = tuple(text.split("/"))
     for part in parts:
         if part in ("", "."):
-            raise OmertaError(f"env file pattern {text!r} has an empty or '.' part")
+            raise OmertaError(f"env file pattern {name} has an empty or '.' part")
         if part == "..":
-            raise OmertaError(f"env file pattern {text!r} has a '..' part")
+            raise OmertaError(f"env file pattern {name} has a '..' part")
         if "**" in part and part != "**":
-            raise OmertaError(f"env file pattern {text!r} has '**' within a part")
+            raise OmertaError(f"env file pattern {name} has '**' within a part")
     return parts
 
 

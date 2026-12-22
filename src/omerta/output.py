@@ -31,26 +31,24 @@ def quote(raw: bytes) -> str:
     UTF-8. Any other, non-ASCII included, is as it is.
     """
     text = raw.decode("utf-8", "surrogateescape")
-    if not any(_special(char) for char in text):
-        return text
-    quoted = []
+    escaped = escape(text)
+    return text if escaped == text else f'"{escaped}"'
+
+
+def escape(text: str) -> str:
+    """What :func:`quote` writes between its quotes, for a text decoded as it decodes one."""
+    escaped = []
     for char in text:
         code = ord(char)
         if 0xDC80 <= code <= 0xDCFF:
-            quoted.append(f"\\{code - 0xDC00:03o}")
+            escaped.append(f"\\{code - 0xDC00:03o}")
         elif code in _ESCAPES:
-            quoted.append(_ESCAPES[code])
+            escaped.append(_ESCAPES[code])
         elif code < 0x20 or code == 0x7F:
-            quoted.append(f"\\{code:03o}")
+            escaped.append(f"\\{code:03o}")
         else:
-            quoted.append(char)
-    return '"' + "".join(quoted) + '"'
-
-
-def _special(char: str) -> bool:
-    """Whether a character makes a path or a name quoted."""
-    code = ord(char)
-    return code < 0x20 or code == 0x7F or char in '"\\' or 0xDC80 <= code <= 0xDCFF
+            escaped.append(char)
+    return "".join(escaped)
 
 
 @dataclass(frozen=True)

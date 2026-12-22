@@ -36,8 +36,8 @@ def test_version_and_help_exit_with_0(omerta, tmp_path: Path):
     [
         ([], "the following arguments are required: COMMAND"),
         (["scan"], "invalid choice: 'scan'"),
-        (["check", "--min-chars", "0"], "'0' is not an integer of at least 1"),
-        (["check", "--min-chars", "eight"], "'eight' is not an integer of at least 1"),
+        (["check", "--min-chars", "0"], "0 is not an integer of at least 1"),
+        (["check", "--min-chars", "eight"], "eight is not an integer of at least 1"),
         (["check", "--all", "a.py"], "PATH arguments cannot be given with --all"),
         (["history", "a.py"], "unrecognized arguments: a.py"),
         (["check", "-C", "x"], "unrecognized arguments: -C"),
@@ -73,6 +73,98 @@ def test_a_usage_error_names_an_argument_with_its_values_hidden(
     assert (result.code, result.out) == (2, "")
     assert result.err.startswith("usage: omerta [-h]")
     assert result.err.endswith("\nomerta: error: unrecognized arguments: -<BUCKET>.json\n")
+
+
+@pytest.mark.parametrize(
+    ("value", "args", "problem"),
+    [
+        # argparse takes the first letters of these for options.
+        (
+            "quarterly-reports-7731",
+            ["check", "-quarterly-reports-7731.json"],
+            "unrecognized arguments: -<BUCKET>.json",
+        ),
+        (
+            "q-reports-7731-prod",
+            ["check", "-q-reports-7731-prod.json"],
+            "unrecognized arguments: -<BUCKET>.json",
+        ),
+        (
+            "Config-reports-7731",
+            ["-Config-reports-7731", "scan"],
+            "invalid choice: 'scan'",
+        ),
+        # These, `repr` writes with escapes.
+        (
+            "abcd\u00a0efgh1",
+            ["check", "--min-chars", "abcd\u00a0efgh1"],
+            "argument --min-chars: <BUCKET> is not an integer of at least 1",
+        ),
+        ("abcd\u00a0efgh1", ["abcd\u00a0efgh1"], "invalid choice: '<BUCKET>'"),
+        ("esc\x1b[31m-7731", ["esc\x1b[31m-7731"], "invalid choice: '<BUCKET>'"),
+        ("it's\"quoted", ["check", "--all=it's\"quoted"], "explicit argument '<BUCKET>'"),
+        ("CORP\\svc-build-77", ["CORP\\svc-build-77"], "invalid choice: '<BUCKET>'"),
+        # Without its value, the command line can be read, or prints its help.
+        ("--unknown-7731", ["check", "--unknown-7731"], "the arguments cannot be read"),
+        ("--min-chars=x", ["check", "--min-chars=x", "-h"], "the arguments cannot be read"),
+    ],
+)
+def test_a_usage_error_names_no_part_of_a_value(
+    omerta, repo: Repo, value: str, args: list[str], problem: str
+):
+    # Without the encoded forms, of which JSON's has some of the escapes.
+    repo.write(".omerta.toml", "encoded = false\n")
+    repo.write(".env", f"BUCKET={value}\n")
+    result = omerta(*args, cwd=repo.path)
+    assert (result.code, result.out) == (2, "")
+    assert result.err.startswith("usage: omerta ")
+    assert problem in result.err
+    result.assert_silent_about(value, value[1:], repr(value)[1:-1])
+
+
+def test_a_usage_error_hides_the_values_of_the_env_files_that_its_options_name(omerta, repo: Repo):
+    repo.write("secrets.txt", "BUCKET=acme-prod-data-7731\n")
+    run = ("check", "--env-file", "secrets.txt")
+    unknown = omerta(*run, "-acme-prod-data-7731.json", cwd=repo.path)
+    # argparse stops at this one, before it gives any of the command's options.
+    wrong = omerta(*run, "--min-chars", "acme-prod-data-7731", cwd=repo.path)
+    assert unknown.err.endswith("error: unrecognized arguments: -<BUCKET>.json\n")
+    assert wrong.err.endswith("--min-chars: <BUCKET> is not an integer of at least 1\n")
+    for result in (unknown, wrong):
+        assert result.code == 2
+        result.assert_silent_about("acme-prod-data-7731")
+
+
+@pytest.mark.parametrize(
+    ("value", "args", "folder"),
+    [
+        ("config-7731", ["-C", "config-7731"], "<BUCKET>"),
+        ("config-7731", ["-Cconfig-7731"], "<BUCKET>"),
+        ("config-7731", ["-C.", "-Cconfig-7731/sub"], "<BUCKET>/sub"),
+        # Not even without its first letter.
+        ("Config-7731", ["-Config-7731"], "a folder given with -C"),
+    ],
+)
+def test_a_folder_that_does_not_exist_is_named_without_any_part_of_a_value(
+    omerta, repo: Repo, value: str, args: list[str], folder: str
+):
+    repo.write(".env", f"BUCKET={value}\n")
+    result = omerta(*args, "check", cwd=repo.path)
+    assert (result.code, result.err) == (2, f"omerta: cannot change to {folder}: no such folder\n")
+    result.assert_silent_about(value, value[1:])
+
+
+@pytest.mark.parametrize("argument", ["-\ud800x", "-\udcff\ud800", "-\udcffx"])
+def test_an_argument_that_is_not_unicode_is_a_usage_error_as_any_other(
+    omerta, repo: Repo, argument: str
+):
+    # Windows' arguments can have half of a character, and those of other
+    # platforms a byte that is not UTF-8.
+    repo.write(".env", "BUCKET=acme-prod-data-7731\n")
+    for args in (["check", argument], ["check", "--min-chars", argument[1:]], [argument[1:]]):
+        result = omerta(*args, cwd=repo.path)
+        assert (result.code, result.out) == (2, "")
+        assert "\nomerta" in result.err
 
 
 def test_a_usage_error_hides_the_values_of_the_folder_given_with_c(
@@ -171,6 +263,97 @@ def test_an_error_before_the_env_files_are_read_names_their_values_hidden(
     monkeypatch.setenv("GIT_INDEX_FILE", ".git/acme-prod-data-7731")
     index = omerta("check", cwd=repo.path)
     assert index.err == "omerta: GIT_INDEX_FILE names .git/<BUCKET>, which is not a file\n"
+
+
+def test_an_error_hides_the_values_of_a_tracked_env_file_whenever_it_comes(omerta, repo: Repo):
+    repo.write(".env", "BUCKET=acme-prod-data-7731\n")
+    outside = ("check", "../acme-prod-data-7731.json")
+    hidden = "omerta: ../<BUCKET>.json is outside the repository\n"
+    assert omerta(*outside, cwd=repo.path).err == hidden
+    repo.add(".env")
+    # It is no source, but its values are no less secret.
+    result = omerta(*outside, cwd=repo.path)
+    assert (result.code, result.out, result.err) == (2, "", hidden)
+
+
+def test_an_error_hides_a_value_that_its_quoting_escapes(omerta, repo: Repo):
+    repo.write(".env", "BUCKET=acme\x7fprod-7731\nNAME='it\"s\\made-up'\nKEY=abcd\u00a0efgh1\n")
+    repo.write(".omerta.toml", "encoded = false\n")
+    # A file's name, which has the value.
+    repo.write(".env.acme\x7fprod-7731", 'BAD="not closed\n')
+    named = omerta("check", cwd=repo.path)
+    assert named.err == (
+        'omerta: ".env.<BUCKET>", line 1: python-dotenv cannot parse this statement\n'
+    )
+    (repo.path / ".env.acme\x7fprod-7731").unlink()
+    # A pattern of the command line.
+    pattern = omerta("check", "--env-file", '/it"s\\made-up', cwd=repo.path)
+    assert pattern.err == (
+        'omerta: env file pattern "/<NAME>" is absolute: write it from the root\n'
+    )
+    # The configuration, in omerta's own words and in those of tomllib.
+    repo.write(".omerta.toml", '"abcd\u00a0efgh1" = 1\n')
+    setting = omerta("check", cwd=repo.path)
+    assert setting.err == "omerta: .omerta.toml: unknown setting <KEY>\n"
+    repo.write(".omerta.toml", '["abcd\u00a0efgh1"]\n["abcd\u00a0efgh1"]\n')
+    twice = omerta("check", cwd=repo.path)
+    assert twice.err.startswith("omerta: .omerta.toml: Cannot declare ('<KEY>',) twice (at line 2")
+    for result in (named, pattern, setting, twice):
+        assert result.code == 2
+        result.assert_silent_about("prod-7731", "made-up", "efgh1")
+
+
+@pytest.mark.parametrize("command", ["check", "history", "docker"])
+def test_a_folder_that_cannot_be_listed_is_named_with_its_values_hidden(
+    omerta, repo: Repo, monkeypatch: pytest.MonkeyPatch, command: str
+):
+    repo.write(".omerta.toml", 'env-files = ["**/.env"]\n')
+    repo.write(".env", "TOKEN=made-up-token-0123\n")
+    # Walked before the folder and after it.
+    repo.write("a/.env", "A=made-up-value-of-a\n")
+    repo.write("z/.env", "Z=made-up-value-of-z\n")
+    (repo.path / "made-up-token-0123-made-up-value-of-a-made-up-value-of-z").mkdir()
+    scandir = os.scandir
+
+    def refuse(path: str | Path):
+        if Path(path).name.startswith("made-up-token-0123"):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    result = omerta(command, cwd=repo.path)
+    assert (result.code, result.out, result.err) == (
+        2,
+        "",
+        "omerta: folder <TOKEN>-<A>-<Z> cannot be listed (Permission denied)\n",
+    )
+    result.assert_silent_about("made-up-value-of-a", "made-up-value-of-z")
+
+
+def test_docker_names_a_folder_of_a_nested_repository_with_its_values_hidden(
+    omerta, repo: Repo, monkeypatch: pytest.MonkeyPatch
+):
+    repo.write(".omerta.toml", 'env-files = ["**/.env"]\n')
+    repo.write(".env", "TOKEN=tracked-token-0123\n")
+    repo.add(".env")
+    # Only docker enters it, to find what a build would copy.
+    Repo(repo.path / "vendor")
+    (repo.path / "vendor" / "tracked-token-0123").mkdir()
+    scandir = os.scandir
+
+    def refuse(path: str | Path):
+        if Path(path).name == "tracked-token-0123":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    result = omerta("docker", cwd=repo.path)
+    assert (result.code, result.out, result.err) == (
+        2,
+        "",
+        "omerta: folder vendor/<TOKEN> cannot be listed (Permission denied)\n",
+    )
+    assert omerta("check", "--all", cwd=repo.path).lines == [".env: tracked env file"]
 
 
 def test_outside_a_repository_omerta_exits_with_2(

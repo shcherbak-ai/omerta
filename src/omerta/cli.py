@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import functools
+import io
 import os
 import sys
 import traceback
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NoReturn, TextIO
 
@@ -20,6 +24,20 @@ from omerta.search import Target, redact, targets
 _ISSUES = "https://github.com/shcherbak-ai/omerta/issues"
 
 
+@dataclass
+class _Run:
+    """What a run knows and has found so far, from which it prints, after an error too."""
+
+    args: argparse.Namespace
+    top: str | None = None
+    """The root of the repository, once git has named it."""
+
+    searched: list[Target] = field(default_factory=list)
+    """The values searched for, and for ``docker``, those hidden in what it finds."""
+
+    findings: list[Finding] = field(default_factory=list)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run omerta with the arguments of the command line, or ``argv``.
 
@@ -28,99 +46,82 @@ def main(argv: list[str] | None = None) -> int:
         file or an env file in a build context is found, and 2 on an error,
         which wins over findings.
     """
-    # argparse writes each option here as it reads it: after a usage error, the
-    # `-C` folders read before it are still known.
-    args = argparse.Namespace(folders=[])
+    given = sys.argv[1:] if argv is None else argv
+    run = _Run(_arguments())
+    error = None
     try:
-        _parse(sys.argv[1:] if argv is None else argv, args)
-    except SystemExit as exit_:  # --help and --version
-        return exit_.code if isinstance(exit_.code, int) else 0 if exit_.code is None else 2
-    except _UsageError as usage:
-        # An argument may hold a value: a staged file whose name starts with
-        # "-", which argparse reads as an option where no `--` comes before it.
-        folder = os.path.realpath(os.path.join(os.getcwd(), *args.folders))
-        _write(sys.stderr, _hidden(str(usage), _readable(find_repository(folder), None)))
-        return 2
-    findings: list[Finding] = []
-    searched: list[Target] = []
-
-    def hide(data: bytes) -> bytes:
-        """``data`` with each value of the env files replaced by its variable's name."""
-        return redact(data, searched)
-
-    try:
-        _run(args, findings, searched)
-        error = None
-    except GitError as failure:
-        error = failure.describe(hide)
-    except OmertaError as failure:
-        error = str(failure)
+        try:
+            _parse(given, run.args)
+            _search(run)
+        except OmertaError as failure:
+            error = _explained(failure, given, run)
+    except SystemExit:  # --help and --version
+        return 0
     except Exception as failure:  # noqa: BLE001 - reported without its text, which may hold a value
         frame = traceback.extract_tb(failure.__traceback__)[-1]
         error = (
-            f"unexpected {type(failure).__name__} at {Path(frame.filename).name}:{frame.lineno}; "
-            f"please report it at {_ISSUES}"
+            f"omerta: unexpected {type(failure).__name__} at {Path(frame.filename).name}:"
+            f"{frame.lineno}; please report it at {_ISSUES}\n"
         )
-    if not args.quiet:
-        line = json_line if args.json else text_line
-        ordered = sorted(findings, key=sort_key)
+    if run.findings and not run.args.quiet:
+
+        @functools.cache
+        def hide(data: bytes) -> bytes:
+            """``data`` with each value of the env files replaced by its variable's name."""
+            return redact(data, run.searched)
+
+        line = json_line if run.args.json else text_line
+        ordered = sorted(run.findings, key=sort_key)
         _write(sys.stdout, "".join(line(each, hide) + "\n" for each in ordered))
     if error is not None:
-        # A path or an env file's name in the message may hold a value too.
-        _write(sys.stderr, _hidden(f"omerta: {error}\n", searched))
+        _write(sys.stderr, error)
         return 2
-    return 1 if findings else 0
+    return 1 if run.findings else 0
 
 
-def _run(args: argparse.Namespace, findings: list[Finding], searched: list[Target]) -> None:
-    """Run a command, adding what it finds to ``findings``, and its targets to ``searched``."""
-    start = os.getcwd()
-    folder = start
-    top = None
-    try:
-        for given in args.folders:
-            folder = os.path.join(folder, given)
-            if not os.path.isdir(folder):
-                raise OmertaError(f"cannot change to {given}: no such folder")
-        # Where its links lead, as git sees it: git's `--show-cdup` climbs from there.
-        folder = os.path.realpath(folder)
-        executable = find_executable(
-            os.environ.get("PATH", ""), [start, folder], find_repository(folder)
+def _search(run: _Run) -> None:
+    """Run a command, adding what it searches for and what it finds to ``run``."""
+    args = run.args
+    start = folder = os.getcwd()
+    for place, given in enumerate(args.folders):
+        folder = os.path.join(folder, given)
+        if not os.path.isdir(folder):
+            raise _NoFolderError(place)
+    # Where its links lead, as git sees it: git's `--show-cdup` climbs from there.
+    folder = os.path.realpath(folder)
+    executable = find_executable(
+        os.environ.get("PATH", ""), [start, folder], find_repository(folder)
+    )
+    git = Git(executable, folder, environment())
+    git.open()
+    run.top = git.top
+    top = Path(git.top)
+    if args.command == "history" and git.is_shallow():
+        raise OmertaError(
+            "this repository is a shallow clone, whose history stops at a cut: fetch all of "
+            "it (in CI, check out with fetch-depth: 0)"
         )
-        git = Git(executable, folder, environment())
-        git.open()
-        top = git.top
-        if args.command == "history" and git.is_shallow():
-            raise OmertaError(
-                "this repository is a shallow clone, whose history stops at a cut: fetch all of "
-                "it (in CI, check out with fetch-depth: 0)"
-            )
-        settings = _settings(Path(top), args)
-        index = git.index()
-        sources = envfiles.find(Path(top), settings.patterns, {entry.path for entry in index})
-        searched.extend(targets(sources, settings))
-    except OmertaError:
-        # The error may name a path or an env file whose name holds a value:
-        # the values of every env file that can be read are hidden in it.
-        if top is None:
-            top = find_repository(os.path.realpath(folder))
-        searched.extend(_readable(top, args))
-        raise
+    settings = _settings(top, args)
+    index = git.index()
+    sources = envfiles.find(top, settings.patterns, {entry.path for entry in index})
+    run.searched.extend(targets(sources, settings))
     if args.command == "check":
         entries = check.select(git, index, args.paths, args.all)
-        check.run(git, entries, searched, settings.patterns, findings)
+        check.run(git, entries, run.searched, settings.patterns, run.findings)
     elif args.command == "history":
-        history.run(git, searched, settings.patterns, findings)
+        history.run(git, run.searched, settings.patterns, run.findings)
     else:
+        # docker names tracked env files and those of nested repositories too,
+        # and a path may hold one of their values (`Dockerfile.<TOKEN>`): they
+        # are hidden in its output as the sources' are.
         known = {source.path for source in sources}
-        searched.extend(_also_named(Path(top), settings, known))
-        docker.run(Path(top), settings, findings)
+        others = [path for path in envfiles.every(top, settings.patterns) if path not in known]
+        run.searched.extend(_readable(top, others, settings))
+        docker.run(top, settings, run.findings)
 
 
-def _settings(top: Path, args: argparse.Namespace | None) -> config.Settings:
-    """The settings of a run: the options of ``args``, if read, over the configuration."""
-    if args is None:
-        return config.load(top)
+def _settings(top: Path, args: argparse.Namespace) -> config.Settings:
+    """The settings of a run: its options over the configuration."""
     return config.load(
         top,
         env_files=args.env_files,
@@ -130,52 +131,86 @@ def _settings(top: Path, args: argparse.Namespace | None) -> config.Settings:
     )
 
 
-def _also_named(top: Path, settings: config.Settings, known: set[str]) -> list[Target]:
-    """The targets of the env files that ``docker`` reports beside the sources, to hide in it.
+def _readable(top: Path, paths: list[str], settings: config.Settings) -> list[Target]:
+    """The targets of the env files at ``paths``, to hide in what is printed.
 
-    It names tracked env files and those of nested repositories too, and a
-    path may hold one of their values (``Dockerfile.<TOKEN>``), so their
-    values are hidden in its output as the sources' are. One that cannot be
-    read or parsed, or a swap file, has none.
+    One that cannot be read or parsed, or a swap file, has none.
     """
     found: list[Target] = []
-    for path in envfiles.every(top, settings.patterns):
-        if path not in known:
-            env_file = envfiles.EnvFile(path, top.joinpath(*path.split("/")))
-            with contextlib.suppress(OmertaError):
-                found.extend(targets([env_file], settings))
+    for path in paths:
+        env_file = envfiles.EnvFile(path, top.joinpath(*path.split("/")))
+        with contextlib.suppress(OmertaError):
+            found.extend(targets([env_file], settings))
     return found
 
 
-def _readable(top: str | None, args: argparse.Namespace | None) -> list[Target]:
+def _explained(failure: OmertaError, given: list[str], run: _Run) -> str:
+    """An error as it is printed, with the values of the env files hidden in it.
+
+    argparse may take an argument apart (``-quarterly.json`` as ``-q`` and
+    ``-uarterly.json``), and what is left of a value is not found in the
+    message: the text is that of the command line read again, with the values
+    hidden in each argument first.
+    """
+    known = [*run.searched, *_known(run)]
+
+    def hide(data: bytes) -> bytes:
+        """``data`` with each value replaced, as it is or escaped."""
+        return redact(data, known, escaped=True)
+
+    text = failure.describe(hide) if isinstance(failure, GitError) else str(failure)
+    if isinstance(failure, (_UsageError, _NoFolderError)):
+        args, usage = _read_again([_hidden(each, hide) for each in given])
+        if isinstance(failure, _UsageError):
+            return _hidden(usage, hide)
+        # They are the same folders, unless a value was what made a `-C` of one.
+        if len(args.folders) == len(run.args.folders):
+            text = f"cannot change to {args.folders[failure.place]}: no such folder"
+    return _hidden(f"omerta: {text}\n", hide)
+
+
+def _known(run: _Run) -> list[Target]:
     """The targets of every env file that can be read, to hide in an error.
 
-    For an error that comes before the search has its own: the env files of the
-    repository at ``top``, tracked ones too, as the index may not have been
-    read, with the settings of the run, or the defaults where those cannot be
-    read.
+    They are those of the repository, tracked ones too, whatever the run had
+    read of them, and with its settings, or the defaults where those cannot be
+    read. A folder that cannot be listed has none.
     """
-    found: list[Target] = []
+    top = run.top
     if top is None:
-        return found
+        folder = os.path.join(os.getcwd(), *run.args.folders)
+        top = find_repository(os.path.realpath(folder))
+    if top is None:
+        return []
     try:
-        settings = _settings(Path(top), args)
+        settings = _settings(Path(top), run.args)
     except OmertaError:
         settings = config.DEFAULTS
-    with contextlib.suppress(OmertaError):
-        for source in envfiles.find(Path(top), settings.patterns, set()):
-            with contextlib.suppress(OmertaError):
-                found.extend(targets([source], settings))
-    return found
+    paths = envfiles.every(Path(top), settings.patterns, lenient=True)
+    return _readable(Path(top), paths, settings)
 
 
-def _hidden(text: str, searched: list[Target]) -> str:
-    """``text`` with each value of the env files replaced by its variable's name."""
-    data = redact(text.encode("utf-8", "surrogateescape"), searched)
-    return data.decode("utf-8", "backslashreplace")
+def _hidden(text: str, hide: Callable[[bytes], bytes]) -> str:
+    """``text``, of arguments and paths, after ``hide``, as text that can be printed."""
+    try:
+        data = text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:  # half of a character, which an argument on Windows can hold
+        data = text.encode("utf-8", "backslashreplace")
+    return hide(data).decode("utf-8", "backslashreplace")
 
 
-class _UsageError(Exception):
+class _NoFolderError(OmertaError):
+    """A ``-C`` folder that does not exist, given by its place among them.
+
+    It is named when the error is printed: ``-Config`` is read as ``-C onfig``.
+    """
+
+    def __init__(self, place: int) -> None:
+        super().__init__("cannot change to a folder given with -C: no such folder")
+        self.place = place
+
+
+class _UsageError(OmertaError):
     """A command line that cannot be read: argparse's usage and message, not yet printed."""
 
 
@@ -185,6 +220,35 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         """Raise the usage and ``message``, as argparse would print them."""
         raise _UsageError(f"{self.format_usage()}{self.prog}: error: {message}\n")
+
+
+def _arguments() -> argparse.Namespace:
+    """The arguments of a command line before any is read.
+
+    argparse writes the options that come before the command here as it reads
+    them: after a usage error, the ``-C`` folders read before it are known.
+    """
+    return argparse.Namespace(folders=[], env_files=None, min_chars=None, ignore=[], encoded=None)
+
+
+def _read_again(given: list[str]) -> tuple[argparse.Namespace, str]:
+    """What a command line that cannot be run gives once its values are hidden.
+
+    Returns:
+        Its arguments, as far as they are read, and argparse's usage and
+        message, which names no argument where the command line can now be read.
+    """
+    args = _arguments()
+    parser, _ = _parser()
+    usage = f"{parser.format_usage()}omerta: error: the arguments cannot be read\n"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            _parse(given, args)
+    except _UsageError as failure:
+        usage = str(failure)
+    except SystemExit:  # --help and --version, printed nowhere
+        pass
+    return args, usage
 
 
 def _parse(given: list[str], args: argparse.Namespace) -> None:
@@ -199,6 +263,12 @@ def _parse(given: list[str], args: argparse.Namespace) -> None:
     parser, check_parser = _parser()
     end = given.index("--") if "--" in given else len(given)
     paths = given[end + 1 :]
+    # argparse writes a command's options only once it has read them all: the
+    # env files are read first, for the error of another option.
+    patterns = _Parser(add_help=False)
+    patterns.add_argument("--env-file", dest="env_files", action="append")
+    with contextlib.suppress(_UsageError):
+        patterns.parse_known_args(given[:end], args)
     _, left = parser.parse_known_args(given[:end], args)
     if args.command == "check":
         # argparse gives a command the PATHs before one of its options only:
@@ -280,7 +350,7 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
             "Search every blob reachable from a ref, and the messages of the commits and tags."
         ),
     )
-    built = commands.add_parser(
+    commands.add_parser(
         "docker",
         parents=[common],
         help="find the env files in the build context of each Dockerfile of the working tree",
@@ -290,7 +360,6 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
             "BuildKit matches it, does not leave out."
         ),
     )
-    built.set_defaults(min_chars=None, ignore=[], encoded=None)
     return parser, found
 
 
@@ -301,7 +370,7 @@ def _positive(text: str) -> int:
     except ValueError:
         number = 0
     if number < 1:
-        raise argparse.ArgumentTypeError(f"{text!r} is not an integer of at least 1")
+        raise argparse.ArgumentTypeError(f"{text} is not an integer of at least 1")
     return number
 
 

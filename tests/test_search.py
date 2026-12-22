@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from omerta import config, search
 from omerta.envfiles import EnvFile
+from omerta.output import escape, quote
 from omerta.search import LITERAL_LIMIT, Hit, Matcher, Target, line_of, redact, targets
 
 _KEY = "sk-test-0123456789abcdef"
@@ -279,6 +280,36 @@ def test_the_matcher_finds_the_same_with_literals_and_windows_of_a_few_bytes(
         mock.patch.object(search, "WINDOW", window),
     ):
         _assert_found_as_by_a_search_of_every_form(*example)
+
+
+# A value with characters that quoting escapes, each its own way, between two
+# letters that the text around it does not have; and that text, any bytes of a
+# path, with the quotes that decide how `repr` writes those of the value.
+_ODD = st.sampled_from(
+    ["'", '"', "\\", "\x7f", "\x1b", "\n", "\t", "\u00a0", "\u200b", "é", "1", "n"]
+)
+_VALUE = st.lists(_ODD, max_size=6).map(lambda odd: f"V{''.join(odd)}W")
+_AROUND = st.lists(
+    st.sampled_from([b"'", b'"', b"\\", b"\x7f", b"\xff", b"\xc2\xa0", b"a", b"1"]), max_size=4
+).map(b"".join)
+
+
+@given(_VALUE, _AROUND, _AROUND)
+def test_an_error_that_quotes_a_path_shows_the_rest_of_it_and_no_part_of_a_value(
+    value: str, before: bytes, after: bytes
+):
+    target = _target((value.encode(), "plain"))
+    path, hidden = before + value.encode() + after, before + b"<KEY>" + after
+    assert redact(path, [target], escaped=True) == hidden
+    shown = redact(quote(path).encode(), [target], escaped=True).decode()
+    # The quotes stay, where the value was all that the path had to be quoted for.
+    rest = escape(hidden.decode("utf-8", "surrogateescape"))
+    assert shown == (f'"{rest}"' if quote(path).startswith('"') else rest)
+    # As argparse and tomllib write it.
+    text = path.decode("utf-8", "backslashreplace")
+    shown = redact(repr(text).encode(), [target], escaped=True).decode()
+    assert shown.count("<KEY>") == 1
+    assert "V" not in shown and "W" not in shown
 
 
 def _covered(data: bytes, searched: list[Target]) -> list[bool]:

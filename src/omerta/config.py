@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from omerta.errors import OmertaError
+from omerta.output import quote
 from omerta.patterns import DEFAULT_PATTERNS, Pattern
 
 DEFAULT_MIN_CHARS = 8
@@ -111,7 +112,7 @@ def _validate(table: dict[str, Any], source: str) -> dict[str, Any]:
     """The settings of a configuration table, checked key by key."""
     for key, value in table.items():
         if key not in _KEYS:
-            raise OmertaError(f"{source}: unknown setting {key!r}")
+            raise OmertaError(f"{source}: unknown setting {quote(key.encode('utf-8'))}")
         if key == "env-files" and not (_strings(value) and value):
             raise OmertaError(f"{source}: env-files must be a non-empty list of patterns")
         if key == "min-chars" and (type(value) is not int or value < 1):
