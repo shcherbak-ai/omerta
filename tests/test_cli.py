@@ -29,6 +29,39 @@ def test_version_and_help_exit_with_0(omerta, tmp_path: Path):
     help_ = omerta("check", "-h", cwd=tmp_path)
     assert help_.code == 0
     assert "--min-chars N" in help_.out
+    assert "-h, --help" in help_.out
+    # Under its long name, and a start of it, as argparse takes any option.
+    for args in (["check", "--help"], ["check", "--he"], ["history", "-h"], ["docker", "-h"]):
+        assert omerta(*args, cwd=tmp_path).out.startswith(f"usage: omerta {args[0]} [-h]")
+    assert omerta("-h", cwd=tmp_path).out.startswith("usage: omerta [-h]")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # A file whose name starts with `-`, which a hook passes without `--`.
+        ["check", "-hello.txt"],
+        ["check", "app.py", "-qh"],
+        ["check", "--json", "-help.md", "app.py"],
+        ["history", "-qh"],
+        ["docker", "-hq"],
+        ["-hC", "check"],
+    ],
+)
+def test_a_help_option_inside_another_argument_is_a_usage_error(
+    omerta, repo: Repo, args: list[str]
+):
+    # argparse reads the `-h` in it: the help was printed, nothing was
+    # searched, and the run exited with 0.
+    repo.write(".env", f"API_KEY={_KEY}\n")
+    repo.write("app.py", f"{_KEY}\n")
+    repo.add("app.py")
+    result = omerta(*args, cwd=repo.path)
+    assert (result.code, result.out) == (2, "")
+    assert result.err.startswith("usage: omerta ")
+    assert "error: -h is inside another argument" in result.err
+    # Asked for in an argument of its own, the help is printed whatever the others are.
+    assert omerta(*args, "-h", cwd=repo.path).code == 0
 
 
 @pytest.mark.parametrize(
@@ -49,6 +82,11 @@ def test_version_and_help_exit_with_0(omerta, tmp_path: Path):
         (["check", "--all", "--", "a.py"], "PATH arguments cannot be given with --all"),
         (["check", "a.py", "--unknown", "b.py"], "unrecognized arguments: --unknown"),
         (["check", "--env-file", "--", "a.py"], "argument --env-file: expected one argument"),
+        (
+            ["check", "--env-file", "/etc/.env"],
+            "argument --env-file: env file pattern /etc/.env is absolute",
+        ),
+        (["docker", "--env-file="], "argument --env-file: an env file pattern is empty"),
         (["--", "check"], "the following arguments are required: COMMAND"),
     ],
 )
@@ -94,6 +132,11 @@ def test_a_usage_error_names_an_argument_with_its_values_hidden(
             ["-Config-reports-7731", "scan"],
             "invalid choice: 'scan'",
         ),
+        (
+            "h-reports-7731-prod",
+            ["check", "-h-reports-7731-prod.json"],
+            "unrecognized arguments: -<BUCKET>.json",
+        ),
         # These, `repr` writes with escapes.
         (
             "abcd\u00a0efgh1",
@@ -120,6 +163,28 @@ def test_a_usage_error_names_no_part_of_a_value(
     assert result.err.startswith("usage: omerta ")
     assert problem in result.err
     result.assert_silent_about(value, value[1:], repr(value)[1:-1])
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        # The whole argument is the value: without it, the command line can be read.
+        ("--env-file=/reports-7731", "the arguments cannot be read"),
+        ("/reports-7731", "env file pattern <BUCKET>/**.env has '**' within a part"),
+        ("reports-7731", "env file pattern /<BUCKET>/**.env is absolute"),
+    ],
+)
+def test_a_pattern_of_the_command_line_that_cannot_be_read_shows_no_part_of_a_value(
+    omerta, repo: Repo, value: str, problem: str
+):
+    # argparse takes the pattern out of its argument, and the error named it:
+    # a part of the value, in which the whole value is not found.
+    repo.write(".env", f"BUCKET={value}\n")
+    result = omerta("check", "--env-file=/reports-7731/**.env", cwd=repo.path)
+    assert (result.code, result.out) == (2, "")
+    assert result.err.startswith("usage: omerta ")
+    assert problem in result.err
+    result.assert_silent_about("reports-7731")
 
 
 def test_a_usage_error_hides_the_values_of_the_env_files_that_its_options_name(omerta, repo: Repo):
@@ -288,8 +353,8 @@ def test_an_error_hides_a_value_that_its_quoting_escapes(omerta, repo: Repo):
     (repo.path / ".env.acme\x7fprod-7731").unlink()
     # A pattern of the command line.
     pattern = omerta("check", "--env-file", '/it"s\\made-up', cwd=repo.path)
-    assert pattern.err == (
-        'omerta: env file pattern "/<NAME>" is absolute: write it from the root\n'
+    assert pattern.err.endswith(
+        "error: argument --env-file: env file pattern /<NAME> is absolute: write it from the root\n"
     )
     # The configuration, in omerta's own words and in those of tomllib.
     repo.write(".omerta.toml", '"abcd\u00a0efgh1" = 1\n')

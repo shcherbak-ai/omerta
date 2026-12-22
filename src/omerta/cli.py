@@ -19,6 +19,7 @@ from omerta import __version__, check, config, docker, envfiles, history
 from omerta.errors import OmertaError
 from omerta.git import WINDOWS, Git, GitError, environment, find_executable, find_repository
 from omerta.output import Finding, json_line, sort_key, text_line
+from omerta.patterns import Pattern
 from omerta.search import Target, redact, targets
 
 _ISSUES = "https://github.com/shcherbak-ai/omerta/issues"
@@ -217,11 +218,36 @@ class _UsageError(OmertaError):
 
 
 class _Parser(argparse.ArgumentParser):
-    """argparse's parser, whose errors are raised, to be printed with the values hidden."""
+    """argparse's parser, whose errors are raised, to be printed with the values hidden.
+
+    It prints the help only where ``-h`` or ``--help`` is an argument of its
+    own. argparse reads a ``-h`` inside another argument too, the name of a
+    file that starts with ``-`` among them (``-hello.txt``, or ``-qh``), which
+    a hook passes where no ``--`` comes before the PATHs: the help would be
+    printed, nothing searched, and the hook would pass. There it is a usage
+    error.
+    """
+
+    help_alone = True
+    """Whether ``-h`` or ``--help`` is an argument of its own on the command line."""
+
+    def format_help(self) -> str:
+        """The help, or a usage error for a ``-h`` inside another argument."""
+        if not self.help_alone:
+            self.error(
+                "-h is inside another argument: for a PATH that starts with -, put -- before "
+                "the PATHs"
+            )
+        return super().format_help()
 
     def error(self, message: str) -> NoReturn:
         """Raise the usage and ``message``, as argparse would print them."""
         raise _UsageError(f"{self.format_usage()}{self.prog}: error: {message}\n")
+
+
+def _asks_for_help(argument: str) -> bool:
+    """Whether an argument is ``-h``, ``--help`` or a start of it that argparse accepts."""
+    return argument == "-h" or (len(argument) > 2 and "--help".startswith(argument))
 
 
 def _arguments() -> argparse.Namespace:
@@ -262,13 +288,13 @@ def _parse(given: list[str], args: argparse.Namespace) -> None:
     Raises:
         _UsageError: The command line cannot be read.
     """
-    parser, check_parser = _parser()
     end = given.index("--") if "--" in given else len(given)
     paths = given[end + 1 :]
+    parser, check_parser = _parser(any(_asks_for_help(each) for each in given[:end]))
     # argparse writes a command's options only once it has read them all: the
     # env files are read first, for the error of another option.
     patterns = _Parser(add_help=False)
-    patterns.add_argument("--env-file", dest="env_files", action="append")
+    patterns.add_argument("--env-file", dest="env_files", action="append", type=_pattern)
     with contextlib.suppress(_UsageError):
         patterns.parse_known_args(given[:end], args)
     _, left = parser.parse_known_args(given[:end], args)
@@ -285,8 +311,14 @@ def _parse(given: list[str], args: argparse.Namespace) -> None:
         check_parser.error("PATH arguments cannot be given with --all")
 
 
-def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
-    """The parser of the command line, and that of ``check``."""
+def _parser(help_alone: bool = True) -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+    """The parser of the command line, and that of ``check``.
+
+    Args:
+        help_alone: Whether ``-h`` or ``--help`` is an argument of its own on
+            the command line: if not, a ``-h`` that argparse reads is inside
+            another argument (:class:`_Parser`).
+    """
     parser = _Parser(
         prog="omerta",
         description="Fail when a value of your env files, e.g. an API key in .env, is in git.",
@@ -307,6 +339,7 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         "--env-file",
         dest="env_files",
         action="append",
+        type=_pattern,
         metavar="PATTERN",
         help="an env file pattern, repeatable (default: .env and .env.*)",
     )
@@ -362,7 +395,24 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
             "BuildKit matches it, does not leave out."
         ),
     )
+    for each in (parser, *commands.choices.values()):
+        each.help_alone = help_alone
     return parser, found
+
+
+def _pattern(text: str) -> str:
+    """An env file pattern, from the command line.
+
+    One that cannot be read is a usage error, which is printed from the
+    command line read again with the values hidden (:func:`_explained`): the
+    pattern of ``--env-file=PATTERN`` is a part of its argument, and a value
+    that the whole argument holds would not be found in it.
+    """
+    try:
+        Pattern(text)
+    except OmertaError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return text
 
 
 def _positive(text: str) -> int:
