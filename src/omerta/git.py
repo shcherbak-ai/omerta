@@ -285,6 +285,7 @@ class Git:
             "--no-renames",
             "--no-relative",
             "--no-color",
+            "--ignore-submodules=none",
             *options,
         )
         return output.split(b"\0")[:-1]

@@ -465,6 +465,24 @@ def test_an_env_file_that_commit_all_writes_after_an_intent_to_add_is_a_leak(
     assert seen.read_text(encoding="utf-8") == ".env: tracked env file\n1\n" * 3
 
 
+@pytest.mark.parametrize("setting", ["git", "gitmodules"])
+def test_a_value_in_the_path_of_a_submodule_is_found_whatever_the_settings(
+    project: Repo, omerta, setting: str
+):
+    project.write(".env.local", "BUCKET=acme-prod-data-7731\n")
+    path = "vendor/acme-prod-data-7731"
+    project.index_info(("160000", "1" * 40, 0, path.encode()))
+    if setting == "git":
+        project.git("config", "diff.ignoreSubmodules", "all")
+    else:
+        modules = f'[submodule "data"]\n\tpath = {path}\n\turl = ../data\n\tignore = all\n'
+        project.write(".gitmodules", modules)
+    found = "vendor/<BUCKET> (path): BUCKET (from .env.local)"
+    assert omerta("check", cwd=project.path).lines == [found]
+    commit = project.commit("submodule")
+    assert omerta("history", cwd=project.path).lines == [f"{commit} {found}"]
+
+
 def test_a_value_in_a_path_is_found_and_never_shown(project: Repo, omerta):
     project.write(".env.local", "BUCKET=acme-prod-data-7731\n")
     project.write("infra/acme-prod-data-7731.json", f'{{"key": "{_KEY}"}}\n')

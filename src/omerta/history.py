@@ -115,6 +115,7 @@ def run(git: Git, targets: list[Target], patterns: tuple[Pattern, ...], findings
             "-z",
             "--no-renames",
             "--no-color",
+            "--ignore-submodules=none",
             "--diff-merges=combined",
             "--format=%H",
         )
